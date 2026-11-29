@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    body { font-family: system-ui, sans-serif; width: 320px; padding: 14px; background: #0f172a; color: #e2e8f0; margin: 0; }
+    h3 { margin: 0 0 10px; font-size: 14px; color: #38bdf8; }
+    h4 { margin: 0 0 8px; font-size: 12px; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; }
+    label { display: block; font-size: 11px; color: #94a3b8; margin: 8px 0 4px; }
+    input[type="text"], input[type="number"], input[type="password"], select {
+      width: 100%; box-sizing: border-box; padding: 7px; border-radius: 6px;
+      border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 12px;
+    }
+    select:disabled, input:disabled { opacity: 0.45; cursor: not-allowed; }
+    .row { display: flex; gap: 6px; margin-top: 10px; }
+    button { flex: 1; padding: 8px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 12px; }
+    .primary { background: #2563eb; color: #fff; }
+    .danger { background: #dc2626; color: #fff; }
+    .secondary { background: #334155; color: #e2e8f0; flex: 0 0 auto; padding: 6px 10px; }
+    .id-box { display: flex; gap: 6px; align-items: center; }
+    #status { margin-top: 10px; font-size: 12px; padding: 8px; border-radius: 6px; background: #1e293b; word-break: break-word; }
+
+    .divider { border: none; border-top: 1px solid #334155; margin: 12px 0; }
+    .settings-box { background: #111c33; border: 1px solid #293548; border-radius: 8px; padding: 10px; }
+    .settings-box.disabled { opacity: 0.55; }
+    .toggle-row { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; cursor: pointer; font-size: 12px; color: #e2e8f0; }
+    .toggle-row input { margin-top: 2px; accent-color: #f59e0b; cursor: pointer; }
+    .hint { font-size: 10px; color: #94a3b8; margin-top: 4px; line-height: 1.4; }
+    .policy-info { margin-top: 8px; font-size: 11px; padding: 6px 8px; border-radius: 6px; background: #0b1220; color: #94a3b8; font-family: monospace; word-break: break-word; }
+    .save-badge { font-size: 10px; color: #4ade80; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h3>🛡️ Gemini Zero-Trust Bridge</h3>
+
+  <label>Extension ID (untuk flag --ext-id)</label>
+  <div class="id-box">
+    <input id="extId" type="text" readonly />
+    <button id="copyId" class="secondary">Copy</button>
+  </div>
+
+  <label>Port Lokal</label>
+  <input id="port" type="number" value="43110" />
+
+  <label>Session Token (disimpan di RAM saja)</label>
+  <input id="token" type="password" placeholder="Paste token dari terminal..." />
+
+  <div class="row">
+    <button id="connect" class="primary">Connect</button>
+    <button id="disconnect" class="danger">Wipe</button>
+  </div>
+
+  <div id="status">Status: Belum terhubung</div>
+
+  <hr class="divider" />
+
+  <div class="settings-box disabled" id="settingsBox">
+    <h4>
+      <span>⚙️ Pengaturan Sesi (Live)</span>
+      <span class="save-badge" id="saveBadge"></span>
+    </h4>
+
+    <label for="profile">Profile Perintah (Allowlist)</label>
+    <select id="profile" disabled>
+      <option value="strict">Strict (git, ls)</option>
+      <option value="web">Web (git, ls, npm, npx, node)</option>
+      <option value="mobile">Mobile (git, ls, ./gradlew)</option>
+      <option value="go">Go (git, ls, go)</option>
+      <option value="python">Python (git, ls, pytest, python3)</option>
+    </select>
+
+    <label class="toggle-row">
+      <input id="allowGitWrite" type="checkbox" disabled />
+      <span>
+        <strong>Izinkan git add, commit &amp; rm</strong>
+        <div class="hint">Tetap wajib konfirmasi manual di widget. <code>git push</code> &amp; <code>rm</code> OS selalu diblokir permanen.</div>
+      </span>
+    </label>
+
+    <div class="policy-info" id="policyInfo">Hubungkan server dulu untuk mengatur.</div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

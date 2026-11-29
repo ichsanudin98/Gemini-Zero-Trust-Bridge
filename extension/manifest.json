@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Zero-Trust Bridge",
+  "version": "1.0.0",
+  "description": "Self-hosted zero-trust local workspace bridge for Gemini web chat.",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Gemini Zero-Trust Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
