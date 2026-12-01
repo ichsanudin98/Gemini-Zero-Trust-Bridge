@@ -22,11 +22,8 @@ if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
 else
   RUNTIME_DIR="/tmp/gemini-zt-bridge-${UID:-$(id -u)}"
 fi
-mkdir -p "$RUNTIME_DIR"
-
-PID_FILE="$RUNTIME_DIR/server.pid"
-LOG_FILE="$RUNTIME_DIR/server.log"
-META_FILE="$RUNTIME_DIR/session.meta"
+SESSIONS_DIR="$RUNTIME_DIR/sessions"
+mkdir -p "$SESSIONS_DIR"
 
 # Warna ANSI
 RED='\033[0;31m'
@@ -63,21 +60,7 @@ DEFAULT_DOCKER=${DEFAULT_DOCKER//$'\n'/}
 EOF
 }
 
-load_meta() {
-  ACTIVE_WORKSPACE=""
-  ACTIVE_PORT=""
-  ACTIVE_DOCKER=""
-  [ -f "$META_FILE" ] || return 0
-  while IFS='=' read -r key val; do
-    case "$key" in
-      ACTIVE_WORKSPACE) ACTIVE_WORKSPACE="$val" ;;
-      ACTIVE_PORT) ACTIVE_PORT="$val" ;;
-      ACTIVE_DOCKER) ACTIVE_DOCKER="$val" ;;
-    esac
-  done < "$META_FILE"
-}
-
-# --- Helper Sistem ---
+# --- Helper Sistem & Multi-Session ---
 expand_path() {
   local p="$1"
   echo "${p/#\~/$HOME}"
@@ -101,10 +84,22 @@ copy_to_clipboard() {
   return 1
 }
 
-is_running() {
-  [ -f "$PID_FILE" ] || return 1
+pid_file_of()  { echo "$SESSIONS_DIR/$1.pid"; }
+log_file_of()  { echo "$SESSIONS_DIR/$1.log"; }
+meta_file_of() { echo "$SESSIONS_DIR/$1.meta"; }
+
+cleanup_port_runtime() {
+  local p="$1"
+  rm -f "$(pid_file_of "$p")" "$(log_file_of "$p")" "$(meta_file_of "$p")"
+}
+
+is_port_running() {
+  local p="$1"
+  local pf
+  pf="$(pid_file_of "$p")"
+  [ -f "$pf" ] || return 1
   local pid
-  pid="$(cat "$PID_FILE" 2>/dev/null)"
+  pid="$(cat "$pf" 2>/dev/null)"
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   if kill -0 "$pid" 2>/dev/null; then
     local cmd
@@ -116,15 +111,143 @@ is_running() {
   return 1
 }
 
-get_token() {
-  [ -f "$LOG_FILE" ] || return 1
-  grep -m1 -oE 'Token[[:space:]]*:[[:space:]]*[0-9a-f]+' "$LOG_FILE" \
+prune_stale_sessions() {
+  local pf p
+  for pf in "$SESSIONS_DIR"/*.pid; do
+    [ -e "$pf" ] || continue
+    p="$(basename "$pf" .pid)"
+    if ! is_port_running "$p"; then
+      cleanup_port_runtime "$p"
+    fi
+  done
+}
+
+list_active_ports() {
+  prune_stale_sessions
+  local pf ports=()
+  for pf in "$SESSIONS_DIR"/*.pid; do
+    [ -e "$pf" ] || continue
+    ports+=("$(basename "$pf" .pid)")
+  done
+  if [ "${#ports[@]}" -gt 0 ]; then
+    printf '%s\n' "${ports[@]}" | sort -n
+  fi
+}
+
+load_meta_of() {
+  local p="$1"
+  ACTIVE_WORKSPACE=""
+  ACTIVE_PORT="$p"
+  ACTIVE_DOCKER=""
+  local mf
+  mf="$(meta_file_of "$p")"
+  [ -f "$mf" ] || return 0
+  while IFS='=' read -r key val; do
+    case "$key" in
+      ACTIVE_WORKSPACE) ACTIVE_WORKSPACE="$val" ;;
+      ACTIVE_PORT) ACTIVE_PORT="$val" ;;
+      ACTIVE_DOCKER) ACTIVE_DOCKER="$val" ;;
+    esac
+  done < "$mf"
+}
+
+get_token_of() {
+  local lf
+  lf="$(log_file_of "$1")"
+  [ -f "$lf" ] || return 1
+  grep -m1 -oE 'Token[[:space:]]*:[[:space:]]*[0-9a-f]+' "$lf" \
     | awk -F': ' '{print $2}' \
     | tr -d '[:space:]'
 }
 
-cleanup_runtime() {
-  rm -f "$PID_FILE" "$LOG_FILE" "$META_FILE"
+is_port_free() {
+  local p="$1"
+  node -e '
+    const net = require("node:net");
+    const s = net.createServer();
+    s.once("error", () => process.exit(1));
+    s.once("listening", () => s.close(() => process.exit(0)));
+    s.listen(Number(process.argv[1]), "127.0.0.1");
+  ' "$p" 2>/dev/null
+}
+
+find_next_free_port() {
+  local start_port="${1:-43110}"
+  local p="$start_port"
+  for _ in $(seq 0 50); do
+    if ! is_port_running "$p" && is_port_free "$p"; then
+      echo "$p"
+      return 0
+    fi
+    p=$((p + 1))
+  done
+  return 1
+}
+
+find_port_by_workspace() {
+  local target="$1"
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    load_meta_of "$p"
+    if [ "$ACTIVE_WORKSPACE" = "$target" ]; then
+      echo "$p"
+      return 0
+    fi
+  done < <(list_active_ports)
+  return 1
+}
+
+# Memilih port sesi secara interaktif bila lebih dari 1 sesi aktif
+PICKED_PORT=""
+pick_session_port() {
+  local arg_port="${1:-}"
+  PICKED_PORT=""
+
+  if [ -n "$arg_port" ]; then
+    if is_port_running "$arg_port"; then
+      PICKED_PORT="$arg_port"
+      return 0
+    fi
+    echo -e "${RED}Tidak ada sesi aktif di port $arg_port.${NC}"
+    return 1
+  fi
+
+  local ports=()
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] && ports+=("$p")
+  done < <(list_active_ports)
+
+  if [ "${#ports[@]}" -eq 0 ]; then
+    echo -e "${YELLOW}Tidak ada sesi server yang sedang berjalan.${NC}"
+    return 1
+  fi
+
+  if [ "${#ports[@]}" -eq 1 ]; then
+    PICKED_PORT="${ports[0]}"
+    return 0
+  fi
+
+  echo -e "\n${CYAN}Pilih sesi aktif:${NC}"
+  local i=1
+  for p in "${ports[@]}"; do
+    load_meta_of "$p"
+    echo -e "  ${i}) Port ${CYAN}$p${NC} | $(basename "$ACTIVE_WORKSPACE") ${DIM}($ACTIVE_WORKSPACE)${NC}"
+    i=$((i + 1))
+  done
+  read -r -p "Pilih nomor [1-${#ports[@]}] atau ketik nomor port: " sel
+  if [[ "$sel" =~ ^[0-9]+$ ]]; then
+    if [ "$sel" -ge 1 ] && [ "$sel" -le "${#ports[@]}" ]; then
+      PICKED_PORT="${ports[$((sel - 1))]}"
+      return 0
+    elif is_port_running "$sel"; then
+      PICKED_PORT="$sel"
+      return 0
+    fi
+  fi
+  echo -e "${RED}Pilihan tidak valid.${NC}"
+  return 1
 }
 
 # --- Aksi Utama ---
@@ -137,7 +260,7 @@ configure_settings() {
   read -r -p "Default Workspace Path (${DEFAULT_WORKSPACE:-kosong}): " input_ws
   [ -n "$input_ws" ] && DEFAULT_WORKSPACE="$input_ws"
 
-  read -r -p "Default Port (${DEFAULT_PORT:-43110}): " input_port
+  read -r -p "Start Port Default (${DEFAULT_PORT:-43110}): " input_port
   [ -n "$input_port" ] && DEFAULT_PORT="$input_port"
 
   read -r -p "Default Docker Image [ketik 'off' untuk matikan] (${DEFAULT_DOCKER:-OFF}): " input_docker
@@ -153,19 +276,15 @@ configure_settings() {
 
 start_server() {
   local quick_mode="${1:-0}"
+  local arg_ws="${2:-}"
+  local arg_port="${3:-}"
   load_config
+  prune_stale_sessions
 
   if [ ! -f "$SERVER_JS" ]; then
     echo -e "${RED}Error: $SERVER_JS tidak ditemukan.${NC}"
     return 1
   fi
-
-  if is_running; then
-    echo -e "${YELLOW}Server sudah berjalan (PID $(cat "$PID_FILE")). Gunakan Restart atau Stop dulu.${NC}"
-    return 0
-  fi
-
-  cleanup_runtime
 
   if [ -z "$EXT_IDS" ]; then
     echo -e "${YELLOW}Extension ID belum diset (setup pertama kali).${NC}"
@@ -176,8 +295,7 @@ start_server() {
     fi
   fi
 
-  local ws="$DEFAULT_WORKSPACE"
-  local port="${DEFAULT_PORT:-43110}"
+  local ws="${arg_ws:-$DEFAULT_WORKSPACE}"
   local docker_img="$DEFAULT_DOCKER"
 
   if [ "$quick_mode" != "1" ] || [ -z "$ws" ]; then
@@ -196,8 +314,39 @@ start_server() {
     echo -e "${RED}Error: Folder workspace tidak ditemukan -> $resolved_ws${NC}"
     return 1
   fi
+  resolved_ws="$(cd "$resolved_ws" && pwd -P)"
 
-  # Simpan sebagai default terakhir agar sesi berikutnya tinggal tekan Enter
+  # Cek apakah workspace yang sama sudah berjalan
+  local existing_port
+  existing_port="$(find_port_by_workspace "$resolved_ws" || true)"
+  if [ -n "$existing_port" ]; then
+    echo -e "${YELLOW}Workspace ini sudah aktif di port $existing_port!${NC}"
+    show_session_detail "$existing_port"
+    return 0
+  fi
+
+  local suggested_port
+  suggested_port="$(find_next_free_port "${DEFAULT_PORT:-43110}")" || {
+    echo -e "${RED}Tidak menemukan port kosong mulai dari ${DEFAULT_PORT:-43110}.${NC}"
+    return 1
+  }
+
+  local port="${arg_port:-$suggested_port}"
+  if [ "$quick_mode" != "1" ] && [ -z "$arg_port" ]; then
+    read -r -p "Port Lokal [${suggested_port}]: " input_port
+    [ -n "$input_port" ] && port="$input_port"
+  fi
+
+  if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1024 ] || [ "$port" -gt 65535 ]; then
+    echo -e "${RED}Port tidak valid: $port${NC}"
+    return 1
+  fi
+
+  if is_port_running "$port" || ! is_port_free "$port"; then
+    echo -e "${RED}Port $port sedang dipakai. Gunakan port lain (mis. $suggested_port).${NC}"
+    return 1
+  fi
+
   DEFAULT_WORKSPACE="$ws"
   save_config
 
@@ -206,60 +355,64 @@ start_server() {
     args+=("--docker" "$docker_img")
   fi
 
-  : > "$LOG_FILE"
-  nohup node "${args[@]}" > "$LOG_FILE" 2>&1 < /dev/null &
-  local pid=$!
-  echo "$pid" > "$PID_FILE"
+  local pf lf mf
+  pf="$(pid_file_of "$port")"
+  lf="$(log_file_of "$port")"
+  mf="$(meta_file_of "$port")"
 
-  cat > "$META_FILE" <<EOF
+  : > "$lf"
+  nohup node "${args[@]}" > "$lf" 2>&1 < /dev/null &
+  local pid=$!
+  echo "$pid" > "$pf"
+
+  cat > "$mf" <<EOF
 ACTIVE_WORKSPACE=$resolved_ws
 ACTIVE_PORT=$port
 ACTIVE_DOCKER=$docker_img
 EOF
 
-  # Tunggu token muncul (maks 3 detik)
   local token=""
   for _ in $(seq 1 30); do
     if ! kill -0 "$pid" 2>/dev/null; then
       echo -e "${RED}Server gagal menyala. Log error:${NC}"
-      cat "$LOG_FILE"
-      cleanup_runtime
+      cat "$lf"
+      cleanup_port_runtime "$port"
       return 1
     fi
-    token="$(get_token || true)"
+    token="$(get_token_of "$port" || true)"
     [ -n "$token" ] && break
     sleep 0.1
   done
 
   if [ -z "$token" ]; then
     echo -e "${RED}Timeout membaca token dari server. Cek log:${NC}"
-    cat "$LOG_FILE"
+    cat "$lf"
     return 1
   fi
 
   echo -e "\n${GREEN}✅ Gemini Zero-Trust Bridge AKTIF!${NC}"
-  echo -e "   PID       : $pid"
-  echo -e "   Workspace : $resolved_ws"
-  echo -e "   Port      : $port"
+  echo -e "   Workspace : $(basename "$resolved_ws") ${DIM}($resolved_ws)${NC}"
+  echo -e "   Port      : ${CYAN}$port${NC} (PID $pid)"
   echo -e "   Token     : ${CYAN}$token${NC}"
 
   if copy_to_clipboard "$token"; then
-    echo -e "   Clipboard : ${GREEN}Token otomatis tersalin! Tinggal Ctrl+V di Popup Extension.${NC}"
+    echo -e "   Clipboard : ${GREEN}Token otomatis tersalin! Masukkan Port $port & Ctrl+V di Popup Extension.${NC}"
   else
     echo -e "   Clipboard : ${DIM}(Install xclip/wl-clipboard jika ingin auto-copy)${NC}"
   fi
 }
 
-stop_server() {
-  if ! is_running; then
-    cleanup_runtime
-    echo -e "${YELLOW}Server tidak sedang berjalan.${NC}"
+stop_single_port() {
+  local port="$1"
+  if ! is_port_running "$port"; then
+    cleanup_port_runtime "$port"
+    echo -e "${YELLOW}Port $port tidak sedang berjalan.${NC}"
     return 0
   fi
 
   local pid
-  pid="$(cat "$PID_FILE")"
-  echo -e "Menghentikan server (PID $pid)..."
+  pid="$(cat "$(pid_file_of "$port")")"
+  echo -e "Menghentikan server port $port (PID $pid)..."
   kill "$pid" 2>/dev/null || true
 
   for _ in $(seq 1 20); do
@@ -268,107 +421,154 @@ stop_server() {
   done
 
   if kill -0 "$pid" 2>/dev/null; then
-    echo -e "${YELLOW}Tidak merespons SIGTERM, memaksa SIGKILL...${NC}"
     kill -9 "$pid" 2>/dev/null || true
   fi
 
-  cleanup_runtime
-  echo -e "${GREEN}✅ Server berhenti & log/token di RAM sudah dibersihkan.${NC}"
+  cleanup_port_runtime "$port"
+  echo -e "${GREEN}✅ Port $port berhenti & token RAM dibersihkan.${NC}"
+}
+
+stop_server() {
+  local target="${1:-}"
+  if [ "$target" = "all" ]; then
+    local p any=0
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      stop_single_port "$p"
+      any=1
+    done < <(list_active_ports)
+    [ "$any" -eq 0 ] && echo -e "${YELLOW}Tidak ada sesi aktif.${NC}"
+    return 0
+  fi
+
+  if pick_session_port "$target"; then
+    stop_single_port "$PICKED_PORT"
+  fi
+}
+
+restart_server() {
+  local target="${1:-}"
+  if ! pick_session_port "$target"; then
+    return 1
+  fi
+  local p="$PICKED_PORT"
+  load_meta_of "$p"
+  local ws="$ACTIVE_WORKSPACE"
+  stop_single_port "$p"
+  start_server 1 "$ws" "$p"
 }
 
 force_kill_all() {
   local pids
   pids="$(pgrep -f "server/server\.mjs" || true)"
   if [ -z "$pids" ]; then
-    cleanup_runtime
+    rm -f "$SESSIONS_DIR"/*
     echo -e "${YELLOW}Tidak ada proses server/server.mjs yang aktif.${NC}"
     return 0
   fi
-  echo -e "${RED}Menemukan proses aktif:${NC} $pids"
+  echo -e "${RED}Menghentikan paksa proses:${NC} $pids"
   kill -9 $pids 2>/dev/null || true
-  cleanup_runtime
+  rm -f "$SESSIONS_DIR"/*
   echo -e "${GREEN}✅ Semua proses server.mjs berhasil di-kill & runtime dibersihkan.${NC}"
 }
 
-show_status_and_token() {
-  if ! is_running; then
-    echo -e "${RED}Status: STOPPED${NC}"
-    return 1
-  fi
-  load_meta
+show_session_detail() {
+  local p="$1"
+  load_meta_of "$p"
   local pid token
-  pid="$(cat "$PID_FILE")"
-  token="$(get_token || true)"
+  pid="$(cat "$(pid_file_of "$p")")"
+  token="$(get_token_of "$p" || true)"
 
-  echo -e "\n${GREEN}Status    : RUNNING (PID $pid)${NC}"
+  echo -e "\n${GREEN}Status    : RUNNING (Port $p | PID $pid)${NC}"
   echo -e "Workspace : ${ACTIVE_WORKSPACE:-unknown}"
-  echo -e "Port      : ${ACTIVE_PORT:-43110}"
   echo -e "Docker    : ${ACTIVE_DOCKER:-OFF}"
-  echo -e "Log (RAM) : $LOG_FILE"
+  echo -e "Log (RAM) : $(log_file_of "$p")"
   echo -e "Token     : ${CYAN}${token:-tidak terbaca}${NC}"
 
   if [ -n "$token" ] && copy_to_clipboard "$token"; then
-    echo -e "Clipboard : ${GREEN}Token disalin ulang ke clipboard!${NC}"
+    echo -e "Clipboard : ${GREEN}Token port $p disalin ke clipboard!${NC}"
+  fi
+}
+
+show_status_and_token() {
+  local target="${1:-}"
+  if pick_session_port "$target"; then
+    show_session_detail "$PICKED_PORT"
   fi
 }
 
 view_logs() {
-  if [ ! -f "$LOG_FILE" ]; then
-    echo -e "${YELLOW}Belum ada log sesi aktif.${NC}"
-    return
+  local target="${1:-}"
+  if ! pick_session_port "$target"; then
+    return 1
   fi
-  echo -e "${CYAN}--- Live Audit Log (Tekan Ctrl+C untuk kembali ke menu, server tetap jalan) ---${NC}"
+  local lf
+  lf="$(log_file_of "$PICKED_PORT")"
+  echo -e "${CYAN}--- Live Audit Log Port $PICKED_PORT (Tekan Ctrl+C untuk kembali, server tetap jalan) ---${NC}"
   trap 'true' INT
-  tail -n 30 -f "$LOG_FILE"
+  tail -n 30 -f "$lf"
   trap - INT
   echo ""
 }
 
-# --- Mode Subcommand Langsung (opsional) ---
+# --- Mode Subcommand Langsung ---
 case "${1:-}" in
-  start)   start_server 1; exit $? ;;
-  stop)    stop_server; exit $? ;;
-  restart) stop_server; start_server 1; exit $? ;;
+  start)   start_server 1 "${2:-}" "${3:-}"; exit $? ;;
+  stop)    stop_server "${2:-}"; exit $? ;;
+  restart) restart_server "${2:-}"; exit $? ;;
   kill)    force_kill_all; exit $? ;;
-  status|token) show_status_and_token; exit $? ;;
-  logs)    view_logs; exit $? ;;
+  status|token) show_status_and_token "${2:-}"; exit $? ;;
+  logs)    view_logs "${2:-}"; exit $? ;;
   config)  configure_settings; exit $? ;;
 esac
 
-# --- Menu Interaktif ---
+# --- Menu Interaktif Multi-Workspace ---
 while true; do
   load_config
-  echo -e "\n${CYAN}============================================${NC}"
-  echo -e "${CYAN}   🛡️  GEMINI ZERO-TRUST BRIDGE MANAGER${NC}"
-  echo -e "${CYAN}============================================${NC}"
-  if is_running; then
-    load_meta
-    echo -e " Status    : ${GREEN}● RUNNING${NC} (PID $(cat "$PID_FILE") | Port ${ACTIVE_PORT:-43110})"
-    echo -e " Workspace : ${ACTIVE_WORKSPACE:-unknown}"
+  prune_stale_sessions
+  echo -e "\n${CYAN}==================================================${NC}"
+  echo -e "${CYAN}   🛡️  GEMINI ZERO-TRUST BRIDGE (MULTI-WORKSPACE)${NC}"
+  echo -e "${CYAN}==================================================${NC}"
+
+  active_ports=()
+  while IFS= read -r p; do
+    [ -n "$p" ] && active_ports+=("$p")
+  done < <(list_active_ports)
+
+  if [ "${#active_ports[@]}" -gt 0 ]; then
+    echo -e " Sesi Aktif (${GREEN}${#active_ports[@]}${NC}):"
+    for p in "${active_ports[@]}"; do
+      load_meta_of "$p"
+      pid="$(cat "$(pid_file_of "$p")")"
+      echo -e "   ${GREEN}●${NC} :${CYAN}$p${NC}  $(basename "$ACTIVE_WORKSPACE")  ${DIM}(PID $pid | $ACTIVE_WORKSPACE)${NC}"
+    done
   else
     echo -e " Status    : ${RED}○ STOPPED${NC}"
     echo -e " Default   : ${DIM}${DEFAULT_WORKSPACE:-belum diset}${NC}"
   fi
-  echo -e "${CYAN}--------------------------------------------${NC}"
-  echo " 1) Start Server (pilih/pakai workspace default)"
-  echo " 2) Stop Server (hapus token & log RAM)"
-  echo " 3) Restart Server (generate token baru)"
-  echo " 4) Status & Copy Token Sesi Aktif"
-  echo " 5) Lihat Live Audit Log"
-  echo " 6) Force Kill Semua Proses server.mjs"
-  echo " 7) Ubah Config Default (Ext ID, Port, Docker)"
-  echo " 0) Keluar (server tetap jalan di background)"
-  echo -e "${CYAN}--------------------------------------------${NC}"
-  read -r -p "Pilih menu [0-7]: " choice
+
+  echo -e "${CYAN}--------------------------------------------------${NC}"
+  echo " 1) Start Workspace Baru (otomatis cari port kosong)"
+  echo " 2) Stop 1 Workspace"
+  echo " 3) Stop Semua Workspace"
+  echo " 4) Restart 1 Workspace (generate token baru)"
+  echo " 5) Status & Copy Token Sesi"
+  echo " 6) Lihat Live Audit Log"
+  echo " 7) Force Kill Semua Proses server.mjs"
+  echo " 8) Ubah Config Default (Ext ID, Port, Docker)"
+  echo " 0) Keluar (semua server tetap jalan di background)"
+  echo -e "${CYAN}--------------------------------------------------${NC}"
+  read -r -p "Pilih menu [0-8]: " choice
 
   case "$choice" in
     1) start_server 0 ;;
     2) stop_server ;;
-    3) stop_server && start_server 1 ;;
-    4) show_status_and_token ;;
-    5) view_logs ;;
-    6) force_kill_all ;;
-    7) configure_settings ;;
+    3) stop_server all ;;
+    4) restart_server ;;
+    5) show_status_and_token ;;
+    6) view_logs ;;
+    7) force_kill_all ;;
+    8) configure_settings ;;
     0) echo "Keluar dari menu."; exit 0 ;;
     *) echo -e "${RED}Pilihan tidak valid.${NC}" ;;
   esac

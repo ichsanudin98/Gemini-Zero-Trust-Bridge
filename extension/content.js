@@ -3,6 +3,8 @@
   window.__GEMINI_ZT_MOUNTED__ = true;
 
   const MAX_SAFE_INSERT_CHARS = 16_000;
+  const READ_TOOLS = new Set(["list_files", "read_file", "search_text"]);
+  const EDIT_TOOLS = new Set(["patch_file", "write_file"]);
 
   const SYSTEM_PROMPT_CORE = `Kamu terhubung ke workspace lokal melalui Zero-Trust Bridge.
 Untuk memakai tool, keluarkan SATU blok JSON valid di dalam code block markdown dengan penanda "__agent_bridge__": "v1".
@@ -241,9 +243,45 @@ Aturan:
   let currentTab = "pending";
   let isMinimized = false;
 
+  // State Multi-Workspace & Auto-Allow (disinkronkan dari background.js)
+  let tabBridgeState = {
+    bound: false,
+    port: null,
+    workspace: null,
+    profile: null,
+    autoPolicy: {
+      autoRead: false,
+      autoEdit: false,
+      autoInsert: false,
+      autoSend: false,
+      maxSteps: 5,
+    },
+  };
+
+  let bootSettled = false; // Mencegah blok JSON lama dari riwayat chat ikut auto-run saat refresh
+  let autoPaused = false;
+  let isAutoBusy = false;
+  let consecutiveAutoSteps = 0;
+
+  setTimeout(() => {
+    bootSettled = true;
+  }, 2000);
+
   function persistState() {
     saveJsonStorage("processed", [...processedKeys].slice(-300));
     saveJsonStorage("logs", historyLogs.slice(0, 80));
+  }
+
+  function isToolAutoEligible(tool) {
+    const p = tabBridgeState.autoPolicy || {};
+    if (READ_TOOLS.has(tool)) return Boolean(p.autoRead);
+    if (EDIT_TOOLS.has(tool)) return Boolean(p.autoEdit);
+    return false; // run_command & lainnya SELALU manual
+  }
+
+  function hasAnyAutoEnabled() {
+    const p = tabBridgeState.autoPolicy || {};
+    return Boolean(p.autoRead || p.autoEdit);
   }
 
   // --- Mount Closed Shadow DOM ---
@@ -254,18 +292,29 @@ Aturan:
 
   shadow.innerHTML = `
     <style>
-      .panel { width: 375px; max-height: 76vh; display: flex; flex-direction: column; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 12px; font-family: system-ui, -apple-system, sans-serif; box-shadow: 0 12px 32px rgba(0,0,0,0.5); overflow: hidden; }
+      .panel { width: 385px; max-height: 78vh; display: flex; flex-direction: column; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 12px; font-family: system-ui, -apple-system, sans-serif; box-shadow: 0 12px 32px rgba(0,0,0,0.5); overflow: hidden; }
       .header { display: flex; align-items: center; justify-content: space-between; padding: 9px 10px; background: #1e293b; border-bottom: 1px solid #334155; font-size: 12px; font-weight: 700; gap: 6px; }
-      .title-wrap { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
-      .pill { background: #eab308; color: #0f172a; border-radius: 999px; padding: 1px 6px; font-size: 10px; font-weight: 800; display: none; }
+      .title-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+      .ws-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+      .ws-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: #64748b; }
+      .ws-dot.bound { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
+      .pill { background: #eab308; color: #0f172a; border-radius: 999px; padding: 1px 6px; font-size: 10px; font-weight: 800; display: none; flex-shrink: 0; }
       .pill.show { display: inline-block; }
-      .actions { display: flex; gap: 5px; }
+      .actions { display: flex; gap: 5px; flex-shrink: 0; }
       .btn { border: none; border-radius: 6px; padding: 5px 8px; font-size: 11px; font-weight: 600; cursor: pointer; transition: opacity .15s; white-space: nowrap; }
       .btn:hover:not(:disabled) { opacity: 0.9; }
       .btn:disabled { opacity: 0.45; cursor: not-allowed; }
       .btn-copy { background: #0284c7; color: #fff; }
       .btn-handoff { background: #7c3aed; color: #fff; }
       .btn-min { background: #334155; color: #e2e8f0; }
+
+      .auto-bar { display: none; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 10px; background: #172554; border-bottom: 1px solid #1d4ed8; font-size: 10px; color: #bfdbfe; }
+      .auto-bar.show { display: flex; }
+      .auto-bar.paused { background: #422006; border-bottom-color: #a16207; color: #fef08a; }
+      .auto-btns { display: flex; gap: 4px; flex-shrink: 0; }
+      .btn-auto-pause { background: #ca8a04; color: #0f172a; padding: 3px 7px; font-size: 10px; }
+      .btn-auto-off { background: #dc2626; color: #fff; padding: 3px 7px; font-size: 10px; }
+
       .tabs { display: flex; background: #0b1220; border-bottom: 1px solid #334155; }
       .tab { flex: 1; padding: 8px; background: transparent; border: none; color: #94a3b8; font-size: 11px; font-weight: 700; cursor: pointer; border-bottom: 2px solid transparent; }
       .tab.active { color: #38bdf8; border-bottom-color: #38bdf8; background: #131c31; }
@@ -328,14 +377,23 @@ Aturan:
 
     <div class="panel">
       <div class="header">
-        <div class="title-wrap">
-          <span>🛡️ ZT Bridge</span>
+        <div class="title-wrap" id="titleWrap" title="Bind workspace via Popup Extension">
+          <span class="ws-dot" id="wsDot"></span>
+          <span class="ws-label" id="wsLabel">🛡️ Unbound</span>
           <span class="pill" id="pendingPill">0</span>
         </div>
         <div class="actions">
           <button class="btn btn-copy" id="copyPrompt" title="Copy System Prompt untuk sesi baru">Prompt</button>
           <button class="btn btn-handoff" id="copyHandoff" title="Export konteks chat & log terakhir untuk pindah akun/tab">Handoff</button>
           <button class="btn btn-min" id="toggleMin">_</button>
+        </div>
+      </div>
+
+      <div class="auto-bar" id="autoBar">
+        <span id="autoSummary">⚡ AUTO</span>
+        <div class="auto-btns">
+          <button class="btn btn-auto-pause" id="toggleAutoPause">⏸ Pause</button>
+          <button class="btn btn-auto-off" id="emergencyOff" title="Matikan semua Auto-Allow segera">Off</button>
         </div>
       </div>
 
@@ -354,7 +412,14 @@ Aturan:
     </div>
   `;
 
+  const titleWrapEl = shadow.getElementById("titleWrap");
+  const wsDotEl = shadow.getElementById("wsDot");
+  const wsLabelEl = shadow.getElementById("wsLabel");
   const pendingPillEl = shadow.getElementById("pendingPill");
+  const autoBarEl = shadow.getElementById("autoBar");
+  const autoSummaryEl = shadow.getElementById("autoSummary");
+  const toggleAutoPauseBtn = shadow.getElementById("toggleAutoPause");
+  const emergencyOffBtn = shadow.getElementById("emergencyOff");
   const copyPromptBtn = shadow.getElementById("copyPrompt");
   const copyHandoffBtn = shadow.getElementById("copyHandoff");
   const toggleMinBtn = shadow.getElementById("toggleMin");
@@ -372,14 +437,18 @@ Aturan:
     toastEl.textContent = msg;
     toastEl.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 4000);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 4500);
   }
 
   // --- Insert Cepat, Anti-Hang & Anti-Double ke Kotak Chat Gemini ---
-  async function insertIntoGeminiInput(text) {
-    const editor = document.querySelector(
+  function getGeminiEditor() {
+    return document.querySelector(
       'rich-textarea [contenteditable="true"], div.ql-editor[contenteditable="true"], [role="textbox"][contenteditable="true"]'
     );
+  }
+
+  async function insertIntoGeminiInput(text) {
+    const editor = getGeminiEditor();
     if (!editor) return false;
 
     editor.focus();
@@ -446,6 +515,44 @@ Aturan:
     }
   }
 
+  // --- Auto-Send Helper untuk Level 3 ---
+  function findGeminiSendButton() {
+    const selectors = [
+      "button.send-button",
+      'button[data-test-id="send-button"]',
+      'button[aria-label*="Send message" i]',
+      'button[aria-label*="Kirim pesan" i]',
+      'button[aria-label="Send" i]',
+      'button[aria-label="Kirim" i]',
+    ];
+    for (const sel of selectors) {
+      const btn = document.querySelector(sel);
+      if (!btn) continue;
+      if (btn.disabled || btn.getAttribute("aria-disabled") === "true") continue;
+      const aria = (btn.getAttribute("aria-label") || "").toLowerCase();
+      if (aria.includes("stop") || aria.includes("henti")) continue;
+      if (btn.classList.contains("stop")) continue;
+      const rect = btn.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      return btn;
+    }
+    return null;
+  }
+
+  async function waitAndClickSendButton() {
+    await new Promise((r) => setTimeout(r, 200));
+    for (let i = 0; i < 25; i++) {
+      if (autoPaused || !tabBridgeState.autoPolicy?.autoSend) return false;
+      const btn = findGeminiSendButton();
+      if (btn) {
+        btn.click();
+        return true;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return false;
+  }
+
   async function safeInsertWithGuard(text) {
     if (text.length > MAX_SAFE_INSERT_CHARS) {
       navigator.clipboard.writeText(text).catch(() => {});
@@ -475,9 +582,173 @@ Aturan:
     return span;
   }
 
+  // --- Sinkronisasi State Multi-Workspace & Auto-Allow dari Background ---
+  async function syncTabState() {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: "GET_TAB_STATE" });
+      if (res?.ok && res.state) {
+        tabBridgeState = res.state;
+        render();
+        processAutoQueue();
+      }
+    } catch {
+      // Extension mungkin baru di-reload
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg?.type === "BRIDGE_STATE_CHANGED" && msg.state) {
+      const prevAutoOn = hasAnyAutoEnabled();
+      tabBridgeState = msg.state;
+      if (!prevAutoOn && hasAnyAutoEnabled()) {
+        autoPaused = false;
+        consecutiveAutoSteps = 0;
+      }
+      render();
+      processAutoQueue();
+    }
+  });
+
+  // Reset penghitung circuit breaker ketika user menekan Enter manual di chat Gemini
+  document.addEventListener("keydown", (e) => {
+    if (!e.isTrusted || e.key !== "Enter" || e.shiftKey) return;
+    const el = e.target instanceof Element ? e.target : null;
+    if (el && el.closest('rich-textarea, [contenteditable="true"]')) {
+      consecutiveAutoSteps = 0;
+    }
+  });
+
+  // --- Mesin Auto-Allow Berurutan dengan Circuit Breaker ---
+  async function processAutoQueue() {
+    if (isAutoBusy || autoPaused || !tabBridgeState.bound || !hasAnyAutoEnabled()) return;
+
+    // Cari item pending pertama yang layak auto-run
+    let nextItem = null;
+    for (const item of activePending.values()) {
+      if (item.state === "PENDING" && item.allowAuto && isToolAutoEligible(item.payload.tool)) {
+        nextItem = item;
+        break;
+      }
+    }
+    if (!nextItem) return;
+
+    const policy = tabBridgeState.autoPolicy;
+    const maxSteps = Number(policy.maxSteps) || 5;
+    if (consecutiveAutoSteps >= maxSteps) {
+      autoPaused = true;
+      showToast(`⏸ Batas ${maxSteps} langkah auto tercapai. Cek hasil lalu klik Resume atau Approve manual.`);
+      render();
+      return;
+    }
+
+    isAutoBusy = true;
+    try {
+      nextItem.state = "RUNNING";
+      render();
+
+      const res = await chrome.runtime.sendMessage({
+        type: "EXECUTE_TOOL",
+        tool: nextItem.payload.tool,
+        args: nextItem.payload.args || {},
+        isAuto: true,
+      });
+
+      const ok = Boolean(res?.ok);
+      const textOut = ok ? res.output : (res?.error || "Unknown error");
+      nextItem.state = "READY";
+      nextItem.isOk = ok;
+      nextItem.rawOutput = ok ? textOut : `ERROR: ${textOut}`;
+      nextItem.formattedResult = [
+        `[TOOL_RESULT id="${nextItem.payload.id || nextItem.key}" tool="${nextItem.payload.tool}" status="${ok ? "OK" : "ERROR"}"]`,
+        "```text",
+        textOut,
+        "```",
+      ].join("\n");
+
+      consecutiveAutoSteps += 1;
+
+      if (policy.autoInsert && !autoPaused) {
+        if (nextItem.formattedResult.length > MAX_SAFE_INSERT_CHARS) {
+          autoPaused = true;
+          showToast("Output terlalu besar untuk Auto-Insert; dijeda agar tidak hang (klik .txt/Copy).");
+        } else {
+          const inserted = await insertIntoGeminiInput(nextItem.formattedResult);
+          if (inserted) {
+            activePending.delete(nextItem.key);
+            processedKeys.add(nextItem.key);
+            pushLog({
+              time: formatTime(),
+              tool: nextItem.payload.tool,
+              target: summarizeTarget(nextItem.payload.tool, nextItem.payload.args),
+              status: ok ? "DONE" : "ERROR",
+              isAuto: true,
+              argsText: JSON.stringify(nextItem.payload.args || {}, null, 2),
+              outputText: (nextItem.rawOutput || "").slice(0, 1200),
+              formattedResult: nextItem.formattedResult,
+            });
+            render();
+
+            if (policy.autoSend && !autoPaused) {
+              const sent = await waitAndClickSendButton();
+              if (sent) {
+                showToast(`⚡ Auto-Send (${consecutiveAutoSteps}/${maxSteps}): ${nextItem.payload.tool}`);
+              } else {
+                autoPaused = true;
+                showToast("Output masuk chat, tapi tombol Kirim tidak siap. Tekan Enter manual.");
+              }
+            } else {
+              showToast(`⚡ Auto-Run & Insert (${consecutiveAutoSteps}/${maxSteps}). Tekan Enter untuk kirim.`);
+            }
+          } else {
+            autoPaused = true;
+            showToast("Auto-Insert gagal menemukan kotak chat; dijeda.");
+          }
+        }
+      } else {
+        showToast(`⚡ Auto-Run selesai (${nextItem.payload.tool}). Klik Insert Output ke Chat.`);
+      }
+    } finally {
+      isAutoBusy = false;
+      render();
+    }
+
+    // Cek apakah masih ada item lain di antrean (hanya jika tidak Auto-Send agar tidak menumpuk)
+    if (!autoPaused && !tabBridgeState.autoPolicy?.autoSend) {
+      setTimeout(processAutoQueue, 150);
+    }
+  }
+
+  // --- Render UI ---
   function render() {
     const pendingCount = activePending.size;
     const logCount = historyLogs.length;
+
+    // Header Workspace Indicator
+    wsDotEl.classList.toggle("bound", Boolean(tabBridgeState.bound));
+    if (tabBridgeState.bound) {
+      wsLabelEl.textContent = `${tabBridgeState.workspace} :${tabBridgeState.port}`;
+      titleWrapEl.title = `Terikat ke ${tabBridgeState.workspace} (Port ${tabBridgeState.port} | Profile: ${tabBridgeState.profile || "-"})`;
+    } else {
+      wsLabelEl.textContent = "Unbound (Pilih di Popup)";
+      titleWrapEl.title = "Tab ini belum di-bind ke workspace. Klik ikon Extension Popup untuk memilih workspace.";
+    }
+
+    // Auto-Allow Status Bar
+    const autoOn = hasAnyAutoEnabled();
+    autoBarEl.classList.toggle("show", autoOn && !isMinimized);
+    autoBarEl.classList.toggle("paused", autoPaused);
+    if (autoOn) {
+      const p = tabBridgeState.autoPolicy;
+      const modes = [];
+      if (p.autoRead) modes.push("Read");
+      if (p.autoEdit) modes.push("Edit");
+      if (p.autoSend) modes.push("Auto-Send");
+      else if (p.autoInsert) modes.push("Auto-Insert");
+
+      const prefix = autoPaused ? "⏸ PAUSED" : "⚡ AUTO";
+      autoSummaryEl.textContent = `${prefix}: ${modes.join(" + ")} (${consecutiveAutoSteps}/${p.maxSteps || 5})`;
+      toggleAutoPauseBtn.textContent = autoPaused ? "▶ Resume" : "⏸ Pause";
+    }
 
     tabPendingBtn.textContent = `Pending (${pendingCount})`;
     tabLogBtn.textContent = `Log (${logCount})`;
@@ -496,15 +767,21 @@ Aturan:
     bodyListEl.textContent = "";
 
     if (currentTab === "pending") {
-      toolbarHintEl.textContent =
-        pendingCount > 0 ? "Periksa lalu Approve / Insert" : "Atur profile/git di Popup Extension";
+      if (!tabBridgeState.bound) {
+        toolbarHintEl.textContent = "Klik ikon Extension Popup untuk bind tab ini";
+      } else {
+        toolbarHintEl.textContent =
+          pendingCount > 0 ? "Periksa lalu Approve / Insert" : `Profile: ${tabBridgeState.profile || "strict"}`;
+      }
       toolbarActionBtn.textContent = "Skip Semua";
       toolbarActionBtn.classList.toggle("hidden", pendingCount === 0);
 
       if (pendingCount === 0) {
         const empty = document.createElement("div");
         empty.className = "empty";
-        empty.textContent = "Semua beres. Menunggu tool call baru dari Gemini...";
+        empty.textContent = tabBridgeState.bound
+          ? `Terhubung ke ${tabBridgeState.workspace}. Menunggu tool call baru...`
+          : "Tab belum terikat ke workspace. Buka Popup Extension untuk Connect / Bind.";
         bodyListEl.appendChild(empty);
         return;
       }
@@ -678,6 +955,7 @@ Aturan:
         if (danger?.disableApprove) return;
         if (needsCheck && !item.confirmed) return;
 
+        consecutiveAutoSteps = 0; // Aksi manual mereset circuit breaker
         item.state = "RUNNING";
         render();
 
@@ -685,6 +963,7 @@ Aturan:
           type: "EXECUTE_TOOL",
           tool: payload.tool,
           args: payload.args || {},
+          isAuto: false,
         });
 
         const ok = Boolean(res?.ok);
@@ -736,6 +1015,7 @@ Aturan:
         if (!e.isTrusted || item.inserting) return;
         item.inserting = true;
         insertBtn.disabled = true;
+        consecutiveAutoSteps = 0;
 
         await safeInsertWithGuard(formattedResult);
         activePending.delete(key);
@@ -791,8 +1071,9 @@ Aturan:
             : "st-done";
     wrap.className = `log-item ${stClass}`;
 
-    const icon =
+    const baseIcon =
       log.status === "DONE" ? "✅" : log.status === "ERROR" ? "🚫" : log.status === "REJECTED" ? "❌" : "⏭️";
+    const icon = log.isAuto ? `⚡${baseIcon}` : baseIcon;
 
     const row = document.createElement("div");
     row.className = "log-row";
@@ -858,7 +1139,7 @@ Aturan:
     return wrap;
   }
 
-  // --- Event Header & Tabs ---
+  // --- Event Header, Auto-Bar & Tabs ---
   copyPromptBtn.addEventListener("click", async (e) => {
     if (!e.isTrusted) return;
     await navigator.clipboard.writeText(SYSTEM_PROMPT);
@@ -873,6 +1154,31 @@ Aturan:
     copyHandoffBtn.textContent = "Copied!";
     showToast("Handoff Prompt tersalin! Paste di tab/akun Gemini baru.");
     setTimeout(() => (copyHandoffBtn.textContent = "Handoff"), 1800);
+  });
+
+  toggleAutoPauseBtn.addEventListener("click", (e) => {
+    if (!e.isTrusted) return;
+    autoPaused = !autoPaused;
+    if (!autoPaused) {
+      consecutiveAutoSteps = 0;
+      showToast("▶ Auto-Allow dilanjutkan.");
+      render();
+      processAutoQueue();
+    } else {
+      showToast("⏸ Auto-Allow dijeda untuk tab ini.");
+      render();
+    }
+  });
+
+  emergencyOffBtn.addEventListener("click", async (e) => {
+    if (!e.isTrusted) return;
+    autoPaused = true;
+    const res = await chrome.runtime.sendMessage({ type: "DISABLE_AUTO_EMERGENCY" });
+    if (res?.ok && res.autoPolicy) {
+      tabBridgeState.autoPolicy = res.autoPolicy;
+    }
+    showToast("🛑 Semua Auto-Allow dimatikan.");
+    render();
   });
 
   toggleMinBtn.addEventListener("click", (e) => {
@@ -954,6 +1260,7 @@ Aturan:
         payload: parsed,
         state: "PENDING",
         confirmed: false,
+        allowAuto: bootSettled, // Hanya blok baru setelah halaman stabil yang boleh auto-run
       });
       changed = true;
     }
@@ -961,6 +1268,7 @@ Aturan:
     if (changed) {
       if (currentTab !== "pending") currentTab = "pending";
       render();
+      processAutoQueue();
     }
   }
 
@@ -974,10 +1282,11 @@ Aturan:
     if (!hasRelevant) return;
 
     clearTimeout(scanTimer);
-    scanTimer = setTimeout(scanCodeBlocks, 350);
+    scanTimer = setTimeout(scanCodeBlocks, 450);
   });
 
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   render();
   scanCodeBlocks();
+  syncTabState();
 })();
