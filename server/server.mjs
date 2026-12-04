@@ -183,6 +183,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     let stopping = false;
     const stop = async () => { if (stopping) return; stopping = true; await bridge.close(); };
     process.once('SIGTERM', stop); process.once('SIGINT', stop);
-    console.log(`\nZERO-TRUST BRIDGE v2 AKTIF\n  Bind       : http://127.0.0.1:${address.port}\n  Workspace  : ${fs.realpathSync(root.replace(/^~(?=$|[/\\])/, os.homedir()))}\n  Default    : strict | git READ-ONLY\n  Docker     : ${get('--docker') || 'OFF (build tools execute trusted project code on host)'}\n  Token      : ${bridge.token}\n`);
+    console.log(`\nZERO TRUST BRIDGE v2 AKTIF\n  Bind       : http://127.0.0.1:${address.port}\n  Workspace  : ${fs.realpathSync(root.replace(/^~(?=$|[/\\])/, os.homedir()))}\n  Default    : strict | git READ-ONLY\n  Docker     : ${get('--docker') || 'OFF (build tools execute trusted project code on host)'}\n  Token      : ${bridge.token}\n`);
   } catch (err) { console.error(err.message); process.exitCode = 1; }
 }

@@ -404,7 +404,7 @@ EOF
     return 1
   fi
 
-  echo -e "\n${GREEN}✅ Zero-Trust Bridge v2 AKTIF (Gemini / ChatGPT / Claude)!${NC}"
+  echo -e "\n${GREEN}✅ Zero Trust Bridge v2 AKTIF!${NC}"
   echo -e "   Workspace : $(basename "$resolved_ws") ${DIM}($resolved_ws)${NC}"
   echo -e "   Port      : ${CYAN}$port${NC} (PID $pid)"
   echo -e "   Token     : ${CYAN}$token${NC}"
@@ -542,7 +542,7 @@ while true; do
   load_config
   prune_stale_sessions
   echo -e "\n${CYAN}==================================================${NC}"
-  echo -e "${CYAN}   🛡️  GEMINI ZERO-TRUST BRIDGE (MULTI-WORKSPACE)${NC}"
+  echo -e "${CYAN}   🛡️  ZERO TRUST BRIDGE (MULTI-WORKSPACE)${NC}"
   echo -e "${CYAN}==================================================${NC}"
 
   active_ports=()

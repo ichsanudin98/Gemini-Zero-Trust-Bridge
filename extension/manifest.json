@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Zero-Trust Bridge \u2014 Gemini, ChatGPT & Claude",
+  "name": "Zero Trust Bridge",
   "version": "2.0.0",
   "description": "Bridge workspace lokal untuk Gemini, ChatGPT, dan Claude: approval, preview diff, multi-workspace dan Auto-Allow per tab.",
   "permissions": [
@@ -18,7 +18,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Zero-Trust Bridge"
+    "default_title": "Zero Trust Bridge"
   },
   "content_scripts": [
     {

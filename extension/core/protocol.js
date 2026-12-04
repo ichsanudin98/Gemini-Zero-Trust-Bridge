@@ -14,7 +14,7 @@ ZT.parseCall = (text) => {
 ZT.fingerprint = async (call) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([call.tool, call.args]))))]
   .map(byte => byte.toString(16).padStart(2, '0')).join('');
 ZT.formatResult = (call, result) => `[TOOL_RESULT id="${call.id}" tool="${call.tool}" status="${result.ok ? 'OK' : 'ERROR'}"]\n\`\`\`text\n${result.ok ? result.output : result.error}\n\`\`\``;
-ZT.prompt = `Kamu terhubung ke workspace lokal melalui Zero-Trust Bridge (Gemini / ChatGPT / Claude).
+ZT.prompt = `Kamu terhubung ke workspace lokal melalui Zero Trust Bridge (Gemini / ChatGPT / Claude).
 Keluarkan SATU blok JSON valid di code block markdown. Tunggu TOOL_RESULT sebelum langkah berikutnya.
 Format: { "__agent_bridge__": "v1", "id": "ID_UNIK_SETIAP_CALL", "tool": "read_file", "args": { "filePath": "README.md" } }
 Tool:

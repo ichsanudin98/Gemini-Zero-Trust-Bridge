@@ -1,4 +1,4 @@
-# Zero-Trust Bridge v2
+# Zero Trust Bridge
 
 A zero-runtime-dependency bridge from **Gemini Web, ChatGPT Web, and Claude Web** to a local workspace. It uses the browser session you already have, a Manifest V3 extension, and a Node.js server bound to `127.0.0.1`. No model API key or third-party proxy is required.
 

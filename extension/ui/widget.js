@@ -6,8 +6,8 @@ ZT.createWidget = (actions) => {
   shadow.innerHTML = `<style>
     :host{all:initial} *{box-sizing:border-box} .panel{width:min(410px,calc(100vw - 28px));max-height:80vh;display:flex;flex-direction:column;background:#0f172a;color:#e2e8f0;border:1px solid #475569;border-radius:12px;font:12px system-ui,sans-serif;box-shadow:0 12px 32px #0008;overflow:hidden}
     header{padding:10px;background:#1e293b} .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap} strong{overflow-wrap:anywhere} .grow{flex:1} button{font:inherit;font-weight:600;background:#334155;color:#f1f5f9;border:1px solid #64748b;border-radius:5px;padding:5px 8px;cursor:pointer}button:hover{background:#475569}button:disabled{opacity:.5;cursor:not-allowed}button:focus-visible,textarea:focus-visible,input:focus-visible{outline:2px solid #7dd3fc;outline-offset:2px}.primary{background:#166534}.danger{background:#991b1b}.blue{background:#1e40af} .muted{color:#cbd5e1;font-size:11px}.section{padding:8px 10px;border-bottom:1px solid #334155}.body{padding:8px;overflow:auto;min-height:40px}.card{border:1px solid #475569;border-left:3px solid #eab308;border-radius:7px;padding:9px;margin-bottom:8px;overflow-wrap:anywhere}.card.ready{border-left-color:#60a5fa}.card.error{border-left-color:#f87171}.card .row{margin-top:7px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#020617;padding:8px;max-height:180px;overflow:auto;font:11px ui-monospace,monospace} .diff{max-height:300px}.notice{padding:8px 10px;background:#172554;color:#dbeafe;overflow-wrap:anywhere}.tabs button[aria-pressed=true]{background:#1d4ed8}details{margin-top:6px}summary{cursor:pointer;padding:3px}label{display:block;margin:6px 0}textarea{width:100%;min-height:75px;background:#020617;color:#f1f5f9;border:1px solid #64748b;border-radius:5px;padding:6px;font:inherit}.hidden{display:none!important}.badge{color:#fde68a;font-size:10px}input{accent-color:#38bdf8} .confirm{color:#fecaca}
-  </style><section class="panel" aria-label="Zero-Trust Bridge">
-    <header><div class="row"><strong id="title" class="grow">🛡️ ZT Bridge</strong><button id="min" aria-label="Minimalkan panel">−</button></div>
+  </style><section class="panel" aria-label="Zero Trust Bridge">
+    <header><div class="row"><strong id="title" class="grow">🛡️ Zero Trust Bridge</strong><button id="min" aria-label="Minimalkan panel">−</button></div>
       <div id="workspace" class="muted"></div><div class="row"><button id="prompt">Prompt</button><button id="handoff">Handoff</button><button id="diagnostics">Diagnostik</button></div></header>
     <div id="expand">
       <div class="section row" id="auto"><span id="autoSummary" class="grow"></span><button id="pause">Pause</button><button id="off" class="danger">Off</button></div>
@@ -32,7 +32,7 @@ ZT.createWidget = (actions) => {
     btn.addEventListener('click', event => { if (event.isTrusted) Promise.resolve(fn()).catch(err => notice(err.message)); }); return btn;
   };
   function render({ adapter, state, queue, logs, auto, diagnostics, notes }) {
-    $('title').textContent = `🛡️ ZT Bridge · ${adapter.name}`;
+    $('title').textContent = `🛡️ Zero Trust Bridge · ${adapter.name}`;
     $('workspace').textContent = state.bound ? `${state.workspace} :${state.port} · ${state.profile}${state.dockerMode ? ' · Docker' : ''}` : 'Belum terikat — buka popup ekstensi';
     if (shadow.activeElement !== $('notes')) $('notes').value = notes || '';
     const p = state.autoPolicy || ZT.defaultPolicy(), autoOn = p.autoRead || p.autoEdit;
