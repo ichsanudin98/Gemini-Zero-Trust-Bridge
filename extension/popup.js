@@ -1,8 +1,13 @@
+async function send(message) {
+  try { return await chrome.runtime.sendMessage(message); }
+  catch (err) { return { ok: false, error: err.message || "Extension tidak tersedia. Reload popup." }; }
+}
+
 const statusEl = document.getElementById("status");
 const tabBadgeEl = document.getElementById("tabBadge");
 const autoBadgeEl = document.getElementById("autoBadge");
-const notGeminiHintEl = document.getElementById("notGeminiHint");
-const geminiBindControlsEl = document.getElementById("geminiBindControls");
+const notProviderHintEl = document.getElementById("notProviderHint");
+const providerBindControlsEl = document.getElementById("providerBindControls");
 const tabWorkspaceSelectEl = document.getElementById("tabWorkspaceSelect");
 const boundSettingsEl = document.getElementById("boundSettings");
 const profileEl = document.getElementById("profile");
@@ -19,7 +24,7 @@ const autoSendEl = document.getElementById("autoSend");
 const maxStepsEl = document.getElementById("maxSteps");
 
 let activeTabId = null;
-let isGeminiTab = false;
+let isProviderTab = false;
 let currentState = { sessions: {}, tabBindings: {}, boundPort: null, autoPolicy: {} };
 
 function setStatus(text, color = "#94a3b8") {
@@ -38,7 +43,7 @@ function flashBadge(el, text, isError = false) {
 async function detectActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   activeTabId = tab?.id || null;
-  isGeminiTab = Boolean(tab?.url && tab.url.startsWith("https://gemini.google.com/"));
+  isProviderTab = Boolean(ZT.providerFor(tab?.url));
 }
 
 function suggestNextPort(sessions) {
@@ -52,8 +57,8 @@ function renderState() {
   const sessionArr = Object.values(sessions).sort((a, b) => a.port - b.port);
 
   // 1. Bagian Tab Binding
-  notGeminiHintEl.style.display = isGeminiTab ? "none" : "block";
-  geminiBindControlsEl.style.display = isGeminiTab ? "block" : "none";
+  notProviderHintEl.style.display = isProviderTab ? "none" : "block";
+  providerBindControlsEl.style.display = isProviderTab ? "block" : "none";
 
   tabWorkspaceSelectEl.textContent = "";
   const optNone = document.createElement("option");
@@ -72,7 +77,7 @@ function renderState() {
   tabWorkspaceSelectEl.disabled = sessionArr.length === 0;
 
   const boundSession = boundPort ? sessions[String(boundPort)] : null;
-  if (isGeminiTab && boundSession && boundSession.online) {
+  if (isProviderTab && boundSession && boundSession.online) {
     boundSettingsEl.style.display = "block";
     profileEl.value = boundSession.profile || "strict";
     allowGitWriteEl.checked = Boolean(boundSession.allowGitWrite);
@@ -93,7 +98,7 @@ function renderState() {
   } else {
     for (const s of sessionArr) {
       const item = document.createElement("div");
-      const isBoundHere = isGeminiTab && Number(boundPort) === Number(s.port);
+      const isBoundHere = isProviderTab && Number(boundPort) === Number(s.port);
       item.className = `session-item${isBoundHere ? " bound" : ""}`;
 
       const meta = document.createElement("div");
@@ -115,7 +120,7 @@ function renderState() {
       const btns = document.createElement("div");
       btns.className = "row";
 
-      if (isGeminiTab && !isBoundHere && s.online) {
+      if (isProviderTab && !isBoundHere && s.online) {
         const bindBtn = document.createElement("button");
         bindBtn.className = "secondary mini";
         bindBtn.textContent = "Bind";
@@ -140,6 +145,10 @@ function renderState() {
     }
   }
 
+  for (const control of [autoReadEl, autoEditEl, autoInsertEl, autoSendEl, maxStepsEl]) {
+    control.disabled = !isProviderTab || !boundSession || !boundSession.online;
+  }
+
   // 3. Auto-Allow Policy
   autoReadEl.checked = Boolean(autoPolicy.autoRead);
   autoEditEl.checked = Boolean(autoPolicy.autoEdit);
@@ -150,25 +159,25 @@ function renderState() {
   // Status bar atas
   if (sessionArr.length === 0) {
     setStatus("Belum ada workspace terhubung. Jalankan ztbridge lalu Connect di bawah.", "#fbbf24");
-  } else if (isGeminiTab && boundSession) {
+  } else if (isProviderTab && boundSession) {
     setStatus(
       boundSession.online
         ? `Tab ini terhubung ke ${boundSession.workspace} (:${boundSession.port})`
         : `Server ${boundSession.workspace} (:${boundSession.port}) sedang OFFLINE`,
       boundSession.online ? "#4ade80" : "#f87171"
     );
-  } else if (isGeminiTab) {
+  } else if (isProviderTab) {
     setStatus(`${sessionArr.length} workspace siap. Pilih workspace di atas untuk tab ini.`, "#38bdf8");
   } else {
-    setStatus(`${sessionArr.length} workspace aktif di background. Buka gemini.google.com.`, "#38bdf8");
+    setStatus(`${sessionArr.length} workspace aktif di background. Buka Gemini, ChatGPT, atau Claude.`, "#38bdf8");
   }
 }
 
 async function refreshAll({ updateSuggestedPort = false } = {}) {
   await detectActiveTab();
-  const res = await chrome.runtime.sendMessage({
+  const res = await send({
     type: "GET_POPUP_STATE",
-    activeTabId: isGeminiTab ? activeTabId : null,
+    activeTabId: isProviderTab ? activeTabId : null,
   });
   if (res?.ok) {
     currentState = res;
@@ -182,8 +191,8 @@ async function refreshAll({ updateSuggestedPort = false } = {}) {
 }
 
 async function bindTabToPort(port) {
-  if (!isGeminiTab || !activeTabId) return;
-  const res = await chrome.runtime.sendMessage({
+  if (!isProviderTab || !activeTabId) return;
+  const res = await send({
     type: "BIND_TAB",
     tabId: activeTabId,
     port: port ? Number(port) : null,
@@ -197,7 +206,7 @@ async function bindTabToPort(port) {
 }
 
 async function wipeSession(port) {
-  await chrome.runtime.sendMessage({ type: "WIPE_SESSION", port });
+  await send({ type: "WIPE_SESSION", port });
   await refreshAll({ updateSuggestedPort: true });
 }
 
@@ -207,7 +216,7 @@ async function applyLiveConfig() {
   profileEl.disabled = true;
   allowGitWriteEl.disabled = true;
 
-  const res = await chrome.runtime.sendMessage({
+  const res = await send({
     type: "UPDATE_CONFIG",
     port: boundPort,
     profile: profileEl.value,
@@ -223,10 +232,12 @@ async function applyLiveConfig() {
   } else {
     flashBadge(tabBadgeEl, "Gagal update", true);
     await refreshAll();
+    setStatus(res?.error || 'Gagal menyimpan pengaturan server.', '#f87171');
   }
 }
 
 async function applyAutoPolicy() {
+  if (!activeTabId || !currentState.bindingId) return;
   if (autoSendEl.checked && !autoInsertEl.checked) {
     autoInsertEl.checked = true;
   }
@@ -234,8 +245,11 @@ async function applyAutoPolicy() {
     autoSendEl.checked = false;
   }
 
-  const res = await chrome.runtime.sendMessage({
+  for (const control of [autoReadEl, autoEditEl, autoInsertEl, autoSendEl, maxStepsEl]) control.disabled = true;
+  const res = await send({
     type: "UPDATE_AUTO_POLICY",
+    tabId: activeTabId,
+    bindingId: currentState.bindingId,
     autoPolicy: {
       autoRead: autoReadEl.checked,
       autoEdit: autoEditEl.checked,
@@ -250,7 +264,9 @@ async function applyAutoPolicy() {
     flashBadge(autoBadgeEl, "Aktif ✓");
     renderState();
   } else {
+    renderState();
     flashBadge(autoBadgeEl, "Gagal", true);
+    setStatus(res?.error || 'Gagal menyimpan Auto-Allow.', '#f87171');
   }
 }
 
@@ -269,11 +285,11 @@ document.getElementById("connect").addEventListener("click", async () => {
   }
 
   setStatus(`Menghubungkan ke port ${port}...`, "#38bdf8");
-  const res = await chrome.runtime.sendMessage({
+  const res = await send({
     type: "CONNECT_SESSION",
     port,
     token,
-    bindTabId: isGeminiTab ? activeTabId : null,
+    bindTabId: isProviderTab ? activeTabId : null,
   });
 
   if (res?.ok) {

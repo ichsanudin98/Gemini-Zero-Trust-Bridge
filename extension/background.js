@@ -1,414 +1,213 @@
-const DEFAULT_AUTO_POLICY = {
-  autoRead: false,
-  autoEdit: false,
-  autoInsert: false,
-  autoSend: false,
-  maxSteps: 5,
-};
+importScripts('providers/registry.js', 'core/protocol.js', 'core/automation.js');
+chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
 
-const READ_TOOLS = new Set(["list_files", "read_file", "search_text"]);
-const EDIT_TOOLS = new Set(["patch_file", "write_file"]);
-
-async function getStore() {
-  const data = await chrome.storage.session.get(["sessions", "tabBindings", "autoPolicy"]);
-  return {
-    sessions: data.sessions && typeof data.sessions === "object" ? data.sessions : {},
-    tabBindings: data.tabBindings && typeof data.tabBindings === "object" ? data.tabBindings : {},
-    autoPolicy: { ...DEFAULT_AUTO_POLICY, ...(data.autoPolicy || {}) },
-  };
+const STORE = 'bridgeV2';
+let storeTail = Promise.resolve();
+const emptyStore = () => ({ sessions: {}, bindings: {}, histories: {}, budgets: {} });
+async function getStore() { return (await chrome.storage.session.get(STORE))[STORE] || emptyStore(); }
+function updateStore(change) {
+  const result = storeTail.then(async () => {
+    const store = await getStore();
+    const value = await change(store);
+    await chrome.storage.session.set({ [STORE]: store });
+    return value;
+  });
+  storeTail = result.catch(() => {});
+  return result;
 }
-
-async function saveStore(patch) {
-  await chrome.storage.session.set(patch);
-}
-
-async function callServer(port, token, endpoint, payload = {}) {
-  const numericPort = Number(port);
-  if (!Number.isInteger(numericPort) || numericPort < 1024 || numericPort > 65535) {
-    return { ok: false, error: "Port tidak valid." };
-  }
-  if (!token) {
-    return { ok: false, error: "Token sesi tidak ditemukan." };
-  }
-
+async function callServer(session, route, body = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), route === '/execute' ? 40000 : route === '/health' ? 3000 : 8000);
   try {
-    const res = await fetch(`http://127.0.0.1:${numericPort}${endpoint}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    return await res.json();
-  } catch (err) {
-    return { ok: false, error: `Gagal konek ke server port ${numericPort} (${err.message}).` };
-  }
+    const res = await fetch(`http://127.0.0.1:${session.port}${route}`, { method: 'POST', signal: controller.signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.token}` }, body: JSON.stringify(body) });
+    const data = await res.json();
+    return { ...data, ok: Boolean(res.ok && data.ok) };
+  } catch (err) { return { ok: false, uncertain: route === '/execute', error: `Server :${session.port}: ${err.name === 'AbortError' ? 'timeout; periksa hasil dengan ID yang sama' : err.message}` }; }
+  finally { clearTimeout(timer); }
 }
-
+function conversation(sender, url) {
+  const provider = ZT.providerFor(url);
+  if (!provider) throw new Error('Provider tidak didukung.');
+  const pathname = new URL(url).pathname;
+  const existing = /^\/(c|chat)\/[^/]+/.test(pathname) || /^\/app\/[^/]+/.test(pathname);
+  return { provider: provider.id, path: pathname, conversationId: existing ? pathname : `${pathname}#${sender.documentId || sender.tab.id}` };
+}
+function stateFor(store, sender, url) {
+  const conv = conversation(sender, url), binding = store.bindings[String(sender.tab.id)], s = binding && store.sessions[binding.port];
+  return { ...conv, bound: Boolean(s), ...(s ? { port: s.port, workspace: s.workspace, workspaceId: s.workspaceId, serverId: s.serverId,
+    profile: s.profile, allowGitWrite: s.allowGitWrite, dockerMode: s.dockerMode, bindingId: binding.id } : {}),
+    autoPolicy: binding?.policy || ZT.defaultPolicy() };
+}
+function scope(context) { return `${context.workspaceId}:${context.provider}:${context.conversationId}`; }
+function matches(a, b) { return ['bindingId', 'workspaceId', 'serverId', 'provider', 'conversationId', 'path'].every(key => a?.[key] === b?.[key]); }
+async function tabContext(sender, incoming) {
+  const tab = await chrome.tabs.get(sender.tab.id);
+  if (new URL(tab.url).origin !== sender.origin) throw new Error('Tab berpindah provider.');
+  const store = await getStore(), state = stateFor(store, sender, tab.url);
+  if (!state.bound || !matches(state, incoming)) throw new Error('Binding/workspace/percakapan berubah. Antrean lama dibatalkan.');
+  return { store, state, session: store.sessions[state.port] };
+}
 async function notifyTab(tabId) {
-  if (!tabId) return;
   try {
-    const { sessions, tabBindings, autoPolicy } = await getStore();
-    const port = tabBindings[String(tabId)] || null;
-    const session = port ? sessions[String(port)] || null : null;
-    await chrome.tabs.sendMessage(tabId, {
-      type: "BRIDGE_STATE_CHANGED",
-      state: {
-        bound: Boolean(session),
-        port: session?.port || null,
-        workspace: session?.workspace || null,
-        profile: session?.profile || null,
-        autoPolicy,
-      },
+    // Content script fetches its own state; sender.documentId remains authoritative for new chats.
+    await chrome.tabs.sendMessage(Number(tabId), { type: 'BRIDGE_STATE_CHANGED' });
+  } catch { /* Tab closed or extension not mounted. */ }
+}
+async function notifyAll() {
+  const tabs = await chrome.tabs.query({ url: ZT.providerInfo.map(p => `${p.origin}/*`) });
+  await Promise.all(tabs.map(t => notifyTab(t.id)));
+}
+chrome.tabs.onRemoved.addListener(tabId => updateStore(store => {
+  const old = store.bindings[tabId]; delete store.bindings[tabId];
+  if (old) for (const key of Object.keys(store.budgets)) if (key.startsWith(`${old.id}:`)) delete store.budgets[key];
+}).catch(() => {}));
+
+async function handle(msg, sender) {
+  if (!msg || typeof msg.type !== 'string') throw new Error('Pesan tidak valid.');
+  const popup = sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL('popup.html');
+  const content = sender.id === chrome.runtime.id && sender.frameId === 0 && sender.tab?.id && ZT.providerInfo.some(p => p.origin === sender.origin);
+  if (!popup && !content) throw new Error('Pengirim tidak diizinkan.');
+  const popupTypes = new Set(['GET_POPUP_STATE', 'CONNECT_SESSION', 'BIND_TAB', 'WIPE_SESSION', 'UPDATE_CONFIG', 'UPDATE_AUTO_POLICY']);
+  if (popupTypes.has(msg.type) && !popup) throw new Error('Pengaturan hanya dari popup ekstensi.');
+  if (!popupTypes.has(msg.type) && !content) throw new Error('Pesan hanya dari tab provider.');
+
+  if (msg.type === 'GET_POPUP_STATE') {
+    const snapshot = await getStore();
+    await Promise.all(Object.values(snapshot.sessions).map(async s => {
+      const health = await callServer(s, '/health');
+      await updateStore(store => {
+        const current = store.sessions[s.port];
+        if (!current || current.token !== s.token) return;
+        const same = health.ok && health.protocolVersion === 2 && health.serverId === current.serverId && health.workspaceId === current.workspaceId;
+        store.sessions[s.port] = { ...current, ...(same ? health : {}), online: same, lastError: same ? null : health.error || 'Sesi berubah; Connect ulang.' };
+      });
+    }));
+    const store = await getStore();
+    const sessions = Object.fromEntries(Object.entries(store.sessions).map(([p, s]) => { const { token, ...safe } = s; return [p, safe]; }));
+    const binding = store.bindings[String(msg.activeTabId)];
+    return { ok: true, sessions, boundPort: binding?.port || null, autoPolicy: binding?.policy || ZT.defaultPolicy(), bindingId: binding?.id || null };
+  }
+  if (msg.type === 'CONNECT_SESSION') {
+    const port = Number(msg.port), token = String(msg.token || '').trim();
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(token)) throw new Error('Port atau token tidak valid.');
+    if (msg.bindTabId) { const tab = await chrome.tabs.get(Number(msg.bindTabId)); if (!ZT.providerFor(tab.url)) throw new Error('Tab bukan provider yang didukung.'); }
+    const session = { port, token }, health = await callServer(session, '/health');
+    if (!health.ok || health.protocolVersion !== 2) throw new Error(health.error || 'Server harus versi 2. Restart server yang telah diperbarui.');
+    await updateStore(store => {
+      // A new token/server instance invalidates every old tab binding, including its Auto-Allow.
+      if (store.sessions[port]?.serverId !== health.serverId) {
+        for (const [id, b] of Object.entries(store.bindings)) if (b.port === port) delete store.bindings[id];
+      }
+      store.sessions[port] = { ...session, ...health, online: true };
+      if (msg.bindTabId) store.bindings[msg.bindTabId] = { port, id: crypto.randomUUID(), policy: ZT.defaultPolicy() };
     });
-  } catch {
-    // Tab bukan halaman Gemini atau belum termuat
+    await notifyAll();
+    return { ok: true, workspace: health.workspace, port };
   }
-}
-
-async function notifyAllGeminiTabs() {
-  try {
-    const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
-    await Promise.all(tabs.map((t) => notifyTab(t.id)));
-  } catch {
-    // Abaikan jika tidak ada tab Gemini
-  }
-}
-
-// Bersihkan binding otomatis saat tab ditutup
-chrome.tabs.onRemoved.addListener(async (tabId) => {
-  const { tabBindings } = await getStore();
-  if (Object.hasOwn(tabBindings, String(tabId))) {
-    delete tabBindings[String(tabId)];
-    await saveStore({ tabBindings });
-  }
-});
-
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  const isFromPopup = sender.id === chrome.runtime.id && !sender.tab;
-  const isFromGemini =
-    sender.id === chrome.runtime.id &&
-    sender.origin === "https://gemini.google.com" &&
-    Boolean(sender.tab?.id);
-
-  if (!isFromPopup && !isFromGemini) {
-    sendResponse({ ok: false, error: "Unauthorized message sender." });
-    return false;
-  }
-
-  // --- Endpoint Khusus Popup Extension ---
-  if (msg.type === "GET_POPUP_STATE") {
-    if (!isFromPopup) {
-      sendResponse({ ok: false, error: "Hanya diizinkan dari Popup." });
-      return false;
-    }
-
-    (async () => {
-      const { sessions, tabBindings, autoPolicy } = await getStore();
-      const ports = Object.keys(sessions);
-      const updatedSessions = {};
-
-      await Promise.all(
-        ports.map(async (p) => {
-          const s = sessions[p];
-          const health = await callServer(s.port, s.token, "/health");
-          if (health?.ok) {
-            updatedSessions[p] = {
-              ...s,
-              online: true,
-              workspace: health.workspace,
-              profile: health.profile,
-              allowGitWrite: Boolean(health.allowGitWrite),
-              allowedCommands: health.allowedCommands || [],
-              dockerMode: Boolean(health.dockerMode),
-            };
-          } else {
-            updatedSessions[p] = {
-              ...s,
-              online: false,
-              lastError: health?.error || "Offline",
-            };
-          }
-        })
-      );
-
-      await saveStore({ sessions: updatedSessions });
-      const activeTabId = msg.activeTabId ? String(msg.activeTabId) : null;
-      const boundPort = activeTabId ? tabBindings[activeTabId] || null : null;
-
-      // Jangan pernah kirim token mentah kembali ke UI kecuali tidak diperlukan
-      const safeSessions = {};
-      for (const [p, s] of Object.entries(updatedSessions)) {
-        const { token, ...rest } = s;
-        safeSessions[p] = rest;
-      }
-
-      sendResponse({
-        ok: true,
-        sessions: safeSessions,
-        tabBindings,
-        boundPort,
-        autoPolicy,
-      });
-    })();
-    return true;
-  }
-
-  if (msg.type === "CONNECT_SESSION") {
-    if (!isFromPopup) {
-      sendResponse({ ok: false, error: "Hanya diizinkan dari Popup." });
-      return false;
-    }
-
-    (async () => {
-      const port = Number(msg.port);
-      const token = String(msg.token || "").trim();
-      const health = await callServer(port, token, "/health");
-      if (!health?.ok) {
-        sendResponse({ ok: false, error: health?.error || "Gagal terhubung ke server." });
-        return;
-      }
-
-      const { sessions, tabBindings } = await getStore();
-      sessions[String(port)] = {
-        port,
-        token,
-        online: true,
-        workspace: health.workspace,
-        profile: health.profile,
-        allowGitWrite: Boolean(health.allowGitWrite),
-        allowedCommands: health.allowedCommands || [],
-        dockerMode: Boolean(health.dockerMode),
-      };
-
-      if (msg.bindTabId) {
-        tabBindings[String(msg.bindTabId)] = port;
-      }
-
-      await saveStore({ sessions, tabBindings });
-      if (msg.bindTabId) {
-        await notifyTab(Number(msg.bindTabId));
-      }
-      sendResponse({ ok: true, workspace: health.workspace, port });
-    })();
-    return true;
-  }
-
-  if (msg.type === "BIND_TAB") {
-    if (!isFromPopup) {
-      sendResponse({ ok: false, error: "Hanya diizinkan dari Popup." });
-      return false;
-    }
-
-    (async () => {
-      const tabId = Number(msg.tabId);
-      const { sessions, tabBindings } = await getStore();
-      if (!msg.port) {
-        delete tabBindings[String(tabId)];
-      } else {
+  if (msg.type === 'BIND_TAB') {
+    const tabId = Number(msg.tabId), tab = await chrome.tabs.get(tabId);
+    if (!ZT.providerFor(tab.url)) throw new Error('Tab bukan provider yang didukung.');
+    await updateStore(store => {
+      if (!msg.port) delete store.bindings[tabId];
+      else {
         const port = Number(msg.port);
-        if (!sessions[String(port)]) {
-          sendResponse({ ok: false, error: `Sesi port ${port} tidak ditemukan.` });
-          return;
+        if (!store.sessions[port]) throw new Error('Sesi workspace tidak ditemukan.');
+        store.bindings[tabId] = { port, id: crypto.randomUUID(), policy: ZT.defaultPolicy() };
+      }
+    });
+    await notifyTab(tabId); return { ok: true };
+  }
+  if (msg.type === 'WIPE_SESSION') {
+    await updateStore(store => {
+      if (msg.port === 'ALL') Object.assign(store, emptyStore());
+      else {
+        const workspaceId = store.sessions[msg.port]?.workspaceId;
+        delete store.sessions[msg.port];
+        for (const [id, b] of Object.entries(store.bindings)) if (String(b.port) === String(msg.port)) delete store.bindings[id];
+        for (const key of Object.keys(store.histories)) if (key.startsWith(`${workspaceId}:`)) delete store.histories[key];
+      }
+    });
+    await notifyAll(); return { ok: true };
+  }
+  if (msg.type === 'UPDATE_CONFIG') {
+    const s = (await getStore()).sessions[msg.port]; if (!s) throw new Error('Sesi tidak ditemukan.');
+    const result = await callServer(s, '/config', { profile: msg.profile, allowGitWrite: msg.allowGitWrite });
+    if (result.ok && result.serverId === s.serverId) await updateStore(store => {
+      if (store.sessions[msg.port]?.serverId === s.serverId) Object.assign(store.sessions[msg.port], result);
+    });
+    await notifyAll(); return result;
+  }
+  if (msg.type === 'UPDATE_AUTO_POLICY') {
+    const policy = ZT.normalizePolicy(msg.autoPolicy);
+    await updateStore(store => {
+      const b = store.bindings[msg.tabId];
+      if (!b || b.id !== msg.bindingId) throw new Error('Binding berubah; buka ulang popup.');
+      b.policy = policy;
+      for (const key of Object.keys(store.budgets)) if (key.startsWith(`${b.id}:`)) delete store.budgets[key];
+    });
+    await notifyTab(msg.tabId); return { ok: true, autoPolicy: policy };
+  }
+  if (msg.type === 'GET_TAB_STATE') {
+    const tab = await chrome.tabs.get(sender.tab.id);
+    if (new URL(tab.url).origin !== sender.origin) throw new Error('Provider berubah.');
+    return { ok: true, state: stateFor(await getStore(), sender, tab.url) };
+  }
+  const { state, session } = await tabContext(sender, msg.context);
+  if (msg.type === 'DISABLE_AUTO_EMERGENCY') {
+    await updateStore(store => {
+      const b = store.bindings[sender.tab.id]; if (b?.id === state.bindingId) b.policy = ZT.defaultPolicy();
+    });
+    await notifyTab(sender.tab.id); return { ok: true };
+  }
+  if (msg.type === 'RESET_AUTO_STEPS') {
+    await updateStore(store => { delete store.budgets[`${state.bindingId}:${state.conversationId}`]; });
+    return { ok: true };
+  }
+  if (msg.type === 'GET_HISTORY') return { ok: true, history: (await getStore()).histories[scope(state)] || { seen: [], logs: [], notes: '', logEpoch: 0 } };
+  if (msg.type === 'SAVE_HISTORY') {
+    if (!Array.isArray(msg.seen) || !Array.isArray(msg.logs) || JSON.stringify(msg).length > 900000) throw new Error('Riwayat terlalu besar/tidak valid.');
+    const history = await updateStore(store => {
+      const key = scope(state), old = store.histories[key] || {};
+      const seen = new Map([...(old.seen || []), ...msg.seen]);
+      const logEpoch = (old.logEpoch || 0) + (msg.clearLogs ? 1 : 0);
+      const currentEpoch = msg.logEpoch === undefined || msg.logEpoch === (old.logEpoch || 0);
+      const merged = new Map();
+      if (!msg.clearLogs) for (const entry of [...(currentEpoch ? msg.logs : []), ...(old.logs || [])]) {
+        if (entry?.call?.id && !merged.has(entry.call.id)) merged.set(entry.call.id, entry);
+      }
+      store.histories[key] = { seen: [...seen].slice(-500), logs: [...merged.values()].slice(0, 40), logEpoch,
+        notes: String(msg.notes ?? old.notes ?? '').slice(0, 4000), updated: Date.now() };
+      while (JSON.stringify(store.histories[key]).length > 350000 && store.histories[key].logs.length) store.histories[key].logs.pop();
+      const entries = Object.entries(store.histories).sort((a, b) => b[1].updated - a[1].updated);
+      for (const [id] of entries.slice(8)) delete store.histories[id];
+      return store.histories[key];
+    });
+    return { ok: true, history };
+  }
+  if (msg.type === 'PREVIEW_TOOL' || msg.type === 'EXECUTE_TOOL') {
+    const call = ZT.parseCall(JSON.stringify({ __agent_bridge__: 'v1', ...msg.call }));
+    if (!call) throw new Error('Tool call tidak valid.');
+    if (msg.isAuto) {
+      if (!ZT.autoEligible(call.tool, state.autoPolicy)) throw new Error('Tool tidak diizinkan otomatis; CLI selalu manual.');
+      if (msg.type === 'EXECUTE_TOOL') await updateStore(store => {
+        const binding = store.bindings[sender.tab.id];
+        if (binding?.id !== state.bindingId || !ZT.autoEligible(call.tool, binding.policy)) throw new Error('Auto-Allow telah dimatikan.');
+        const key = `${state.bindingId}:${state.conversationId}`, budget = store.budgets[key] || { ids: [] };
+        if (!budget.ids.includes(call.id)) {
+          if (budget.ids.length >= binding.policy.maxSteps) throw new Error('Batas langkah otomatis tercapai. Resume secara manual.');
+          budget.ids.push(call.id); store.budgets[key] = budget;
         }
-        tabBindings[String(tabId)] = port;
-      }
-      await saveStore({ tabBindings });
-      await notifyTab(tabId);
-      sendResponse({ ok: true });
-    })();
-    return true;
-  }
-
-  if (msg.type === "WIPE_SESSION") {
-    if (!isFromPopup) {
-      sendResponse({ ok: false, error: "Hanya diizinkan dari Popup." });
-      return false;
-    }
-
-    (async () => {
-      const { sessions, tabBindings } = await getStore();
-      if (msg.port === "ALL") {
-        await saveStore({ sessions: {}, tabBindings: {}, autoPolicy: { ...DEFAULT_AUTO_POLICY } });
-        await notifyAllGeminiTabs();
-        sendResponse({ ok: true });
-        return;
-      }
-
-      const key = String(msg.port);
-      delete sessions[key];
-      const affectedTabs = [];
-      for (const [tid, boundPort] of Object.entries(tabBindings)) {
-        if (String(boundPort) === key) {
-          delete tabBindings[tid];
-          affectedTabs.push(Number(tid));
-        }
-      }
-      await saveStore({ sessions, tabBindings });
-      await Promise.all(affectedTabs.map((tid) => notifyTab(tid)));
-      sendResponse({ ok: true });
-    })();
-    return true;
-  }
-
-  if (msg.type === "UPDATE_CONFIG") {
-    if (!isFromPopup) {
-      sendResponse({ ok: false, error: "Pengaturan hanya boleh diubah dari Popup Extension." });
-      return false;
-    }
-
-    (async () => {
-      const port = Number(msg.port);
-      const { sessions } = await getStore();
-      const s = sessions[String(port)];
-      if (!s) {
-        sendResponse({ ok: false, error: "Sesi workspace tidak ditemukan." });
-        return;
-      }
-      const res = await callServer(s.port, s.token, "/config", {
-        profile: msg.profile,
-        allowGitWrite: msg.allowGitWrite,
       });
-      if (res?.ok) {
-        sessions[String(port)] = {
-          ...s,
-          online: true,
-          profile: res.profile,
-          allowGitWrite: Boolean(res.allowGitWrite),
-          allowedCommands: res.allowedCommands || [],
-        };
-        await saveStore({ sessions });
-        await notifyAllGeminiTabs();
-      }
-      sendResponse(res);
-    })();
-    return true;
-  }
-
-  if (msg.type === "UPDATE_AUTO_POLICY") {
-    if (!isFromPopup) {
-      sendResponse({ ok: false, error: "Auto-Allow hanya boleh diubah dari Popup Extension." });
-      return false;
     }
-
-    (async () => {
-      const incoming = msg.autoPolicy || {};
-      const autoSend = Boolean(incoming.autoSend);
-      const autoInsert = autoSend ? true : Boolean(incoming.autoInsert);
-      const maxSteps = Math.min(Math.max(Number(incoming.maxSteps) || 5, 1), 30);
-
-      const autoPolicy = {
-        autoRead: Boolean(incoming.autoRead),
-        autoEdit: Boolean(incoming.autoEdit),
-        autoInsert,
-        autoSend,
-        maxSteps,
-      };
-      await saveStore({ autoPolicy });
-      await notifyAllGeminiTabs();
-      sendResponse({ ok: true, autoPolicy });
-    })();
-    return true;
+    // Recheck after async storage/network boundaries before dispatch.
+    await tabContext(sender, msg.context);
+    return callServer(session, msg.type === 'PREVIEW_TOOL' ? '/preview' : '/execute', { tool: call.tool, args: call.args, approvalId: msg.approvalId,
+      context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: call.id } });
   }
-
-  // --- Endpoint dari Content Script (gemini.google.com) ---
-  if (msg.type === "GET_TAB_STATE") {
-    if (!isFromGemini) {
-      sendResponse({ ok: false, error: "Hanya dari gemini.google.com." });
-      return false;
-    }
-
-    (async () => {
-      const { sessions, tabBindings, autoPolicy } = await getStore();
-      const port = tabBindings[String(sender.tab.id)] || null;
-      const session = port ? sessions[String(port)] || null : null;
-      sendResponse({
-        ok: true,
-        state: {
-          bound: Boolean(session),
-          port: session?.port || null,
-          workspace: session?.workspace || null,
-          profile: session?.profile || null,
-          autoPolicy,
-        },
-      });
-    })();
-    return true;
-  }
-
-  // Kill-switch satu arah dari widget (HANYA bisa mematikan, tidak pernah bisa menyalakan)
-  if (msg.type === "DISABLE_AUTO_EMERGENCY") {
-    if (!isFromGemini) {
-      sendResponse({ ok: false, error: "Unauthorized." });
-      return false;
-    }
-
-    (async () => {
-      const { autoPolicy } = await getStore();
-      const disabled = {
-        ...autoPolicy,
-        autoRead: false,
-        autoEdit: false,
-        autoInsert: false,
-        autoSend: false,
-      };
-      await saveStore({ autoPolicy: disabled });
-      await notifyAllGeminiTabs();
-      sendResponse({ ok: true, autoPolicy: disabled });
-    })();
-    return true;
-  }
-
-  if (msg.type === "EXECUTE_TOOL") {
-    if (!isFromGemini) {
-      sendResponse({ ok: false, error: "Eksekusi hanya diizinkan dari gemini.google.com." });
-      return false;
-    }
-
-    (async () => {
-      const { sessions, tabBindings, autoPolicy } = await getStore();
-      const port = tabBindings[String(sender.tab.id)];
-      const session = port ? sessions[String(port)] : null;
-
-      if (!session) {
-        sendResponse({
-          ok: false,
-          error: "Tab ini belum di-bind ke workspace mana pun. Klik ikon Popup Extension lalu pilih/connect workspace.",
-        });
-        return;
-      }
-
-      // Validasi Zero-Trust di Background untuk jalur Auto-Allow
-      if (msg.isAuto) {
-        const tool = String(msg.tool || "");
-        if (READ_TOOLS.has(tool)) {
-          if (!autoPolicy.autoRead) {
-            sendResponse({ ok: false, error: "Auto-Allow Read-Only sedang tidak aktif." });
-            return;
-          }
-        } else if (EDIT_TOOLS.has(tool)) {
-          if (!autoPolicy.autoEdit) {
-            sendResponse({ ok: false, error: "Auto-Allow Edit File sedang tidak aktif." });
-            return;
-          }
-        } else {
-          sendResponse({
-            ok: false,
-            error: `Tool '${tool}' tidak pernah diizinkan lewat Auto-Allow. Wajib klik Approve manual.`,
-          });
-          return;
-        }
-      }
-
-      const res = await callServer(session.port, session.token, "/execute", {
-        tool: msg.tool,
-        args: msg.args,
-      });
-      sendResponse(res);
-    })();
-    return true;
-  }
-
-  return false;
+  throw new Error('Tipe pesan tidak dikenal.');
+}
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  handle(msg, sender).then(reply, err => reply({ ok: false, error: err.message || 'Bridge gagal.' }));
+  return true;
 });

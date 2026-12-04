@@ -1,0 +1,179 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+export const PROFILES = {
+  strict: ['git', 'ls'], web: ['git', 'ls', 'npm', 'npx', 'node'],
+  mobile: ['git', 'ls', './gradlew'], go: ['git', 'ls', 'go'], python: ['git', 'ls', 'pytest', 'python3'],
+};
+const gitPrefix = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat'];
+
+export function processEnv() {
+  // Do not pass credentials, runtime injection, Git overrides, or arbitrary server environment.
+  const keys = ['PATH', 'HOME', 'USER', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'LANG', 'LC_ALL', 'JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT'];
+  return Object.fromEntries([...keys.filter(k => process.env[k]).map(k => [k, process.env[k]]),
+    ['GIT_TERMINAL_PROMPT', '0'], ['GIT_CONFIG_NOSYSTEM', '1'], ['GIT_CONFIG_GLOBAL', '/dev/null']]);
+}
+
+export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChild } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { cwd, shell: false, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+    onChild?.(child);
+    let size = 0, output = [], failure;
+    const stop = (message) => {
+      failure ||= new Error(message);
+      try { process.platform === 'win32' ? child.kill('SIGKILL') : process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+    };
+    const timer = setTimeout(() => stop(`Perintah timeout (${timeout} ms).`), timeout);
+    const collect = (chunk) => {
+      size += chunk.length;
+      if (size > 512 * 1024) stop('Output perintah melebihi 512 KB.');
+      else output.push(chunk);
+    };
+    child.stdout.on('data', collect); child.stderr.on('data', collect);
+    child.once('error', err => { clearTimeout(timer); reject(err); });
+    child.once('close', (code, signal) => {
+      clearTimeout(timer);
+      if (failure) reject(failure);
+      else resolve({ code, signal, output: Buffer.concat(output).toString('utf8').trim() });
+    });
+  });
+}
+
+export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
+  const children = new Set(), containers = new Set();
+  let closing = false;
+  function launch(bin, args, options = {}) {
+    if (closing) throw new Error('Server sedang berhenti.');
+    return run(bin, args, { cwd: ws.root, timeout, ...options, onChild: child => {
+      children.add(child); child.once('close', () => children.delete(child));
+    } });
+  }
+  async function git(args) {
+    const result = await launch('git', [...gitPrefix, ...args]);
+    if (result.code !== 0) throw new Error(result.output || 'Git gagal.');
+    return result.output;
+  }
+  async function checkRepo() {
+    const top = await git(['rev-parse', '--show-toplevel']);
+    if (fs.realpathSync(top) !== ws.root) throw new Error('Root repository Git harus sama dengan workspace.');
+    const gitDir = await git(['rev-parse', '--absolute-git-dir']);
+    // Linked worktrees have metadata outside the workspace; prohibit writes through them here.
+    if (!ws.inside(fs.realpathSync(gitDir))) throw new Error('Metadata Git di luar workspace. Gunakan checkout mandiri.');
+    const filters = await launch('git', [...gitPrefix, 'config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process)$']);
+    if (filters.code !== 1 && (filters.code !== 0 || filters.output)) throw new Error('Repository memakai filter Git yang dapat menjalankan kode. Jalankan Git manual di terminal.');
+  }
+  const explicitFile = (input, { deleted = false } = {}) => {
+    if (!input || input.startsWith('-') || /[*?\[\]:\\\0]/.test(input) || path.isAbsolute(input)) throw new Error('Gunakan path file relatif eksplisit, tanpa glob/pathspec.');
+    const full = ws.resolve(input, { write: true });
+    if (!deleted && !fs.existsSync(full)) throw new Error('File Git tidak ditemukan.');
+    if (fs.existsSync(full) && (!fs.lstatSync(full).isFile() || fs.lstatSync(full).nlink > 1)) throw new Error('Git hanya menerima file biasa eksplisit.');
+    return path.relative(ws.root, full);
+  };
+  async function safeTracked() {
+    const names = (await git(['ls-files', '-z'])).split('\0').filter(Boolean);
+    return names.filter(name => {
+      try { explicitFile(name, { deleted: true }); return true; } catch { return false; }
+    });
+  }
+  async function prepareGit(args, allowWrite) {
+    await checkRepo();
+    const [sub, ...rest] = args;
+    if (!['status', 'diff', 'log', 'branch', 'show', 'add', 'commit', 'rm'].includes(sub)) throw new Error('Subperintah Git ditolak; git push selalu diblokir.');
+    if (['add', 'commit', 'rm'].includes(sub) && !allowWrite) throw new Error('Git Write belum diaktifkan di popup.');
+    if (sub === 'status') {
+      if (rest.some(x => !['--short', '-s', '--branch', '-b', '--porcelain', '--porcelain=v1'].includes(x))) throw new Error('Flag git status tidak diizinkan.');
+      return [...gitPrefix, 'status', ...rest];
+    }
+    if (sub === 'branch') {
+      if (rest.some(x => !['-a', '--all', '-r', '--remotes', '-v', '-vv', '--list', '--show-current'].includes(x))) throw new Error('git branch hanya boleh membaca daftar branch.');
+      return [...gitPrefix, 'branch', ...rest];
+    }
+    if (sub === 'log' || sub === 'show') {
+      if (rest.some(x => !['--oneline', '--stat', '--name-only', '--decorate'].includes(x) && !/^(-[0-9]{1,3}|--max-count=[0-9]{1,3}|[a-f0-9]{4,40}|HEAD(?:~[0-9]{1,3})?)$/.test(x))) throw new Error('git log/show hanya metadata; gunakan read_file untuk isi file.');
+      return [...gitPrefix, sub, '--no-ext-diff', '--no-textconv', ...(sub === 'show' ? ['--format=fuller', '--stat'] : ['--max-count=20']), ...rest, '--'];
+    }
+    if (sub === 'diff') {
+      const split = rest.indexOf('--');
+      const flags = split < 0 ? rest : rest.slice(0, split);
+      if (flags.some(x => !['--stat', '--name-only', '--cached', '--staged', '--numstat', '--check'].includes(x))) throw new Error('Flag git diff tidak diizinkan. Pisahkan path dengan --.');
+      const files = split < 0 ? await safeTracked() : rest.slice(split + 1).map(x => explicitFile(x, { deleted: true }));
+      if (!files.length) return null;
+      return [...gitPrefix, 'diff', '--no-ext-diff', '--no-textconv', ...flags, '--', ...files];
+    }
+    if (sub === 'commit') {
+      if (rest.length !== 2 || rest[0] !== '-m' || !rest[1].trim() || rest[1].length > 2000) throw new Error('Gunakan git commit -m "pesan" saja.');
+      const staged = (await git(['diff', '--cached', '--name-only', '-z'])).split('\0').filter(Boolean);
+      for (const file of staged) explicitFile(file, { deleted: true });
+      const identity = [];
+      for (const field of ['user.name', 'user.email']) {
+        const local = await launch('git', [...gitPrefix, 'config', '--get', field]);
+        if (local.code === 0 && local.output) continue;
+        const env = processEnv(); delete env.GIT_CONFIG_GLOBAL;
+        // Read only author identity; executable/global Git settings remain disabled for execution.
+        const global = await launch('git', ['config', '--global', '--get', field], { env });
+        if (global.code === 0 && global.output) identity.push('-c', `${field}=${global.output}`);
+      }
+      return [...gitPrefix, ...identity, 'commit', '-m', rest[1]];
+    }
+    const paths = rest[0] === '--' ? rest.slice(1) : rest;
+    if (!paths.length) throw new Error('Sebutkan file eksplisit; git add . / -A dan direktori ditolak.');
+    return [...gitPrefix, sub, '--', ...paths.map(x => explicitFile(x, { deleted: sub === 'add' }))];
+  }
+  function validateTaskArgs(args) {
+    for (const arg of args) {
+      const value = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : arg;
+      if (value.includes('\0') || path.isAbsolute(value) || value.startsWith('~') || /(^|[/\\])\.\.([/\\]|$)/.test(value)) throw new Error('Argumen CLI keluar workspace.');
+      if (!value.startsWith('-') && (value.includes('/') || value.startsWith('.'))) ws.resolve(value, { write: true });
+    }
+  }
+  async function execute(command, args, policy) {
+    if (!PROFILES[policy.profile]?.includes(command)) throw new Error(`Perintah ditolak pada profil ${policy.profile}.`);
+    if (!Array.isArray(args) || args.length > 200 || args.some(x => typeof x !== 'string' || x.includes('\0'))) throw new Error('args harus array string (maksimum 200).');
+    if (command === 'ls') {
+      const flags = args.filter(x => x.startsWith('-'));
+      if (flags.some(x => !/^-[alh1]+$/.test(x))) throw new Error('ls hanya menerima -a, -l, -h, -1 dan path workspace.');
+      const dirs = args.filter(x => !x.startsWith('-'));
+      return { code: 0, output: (dirs.length ? dirs : ['.']).map(dir => {
+        const full = ws.resolve(dir);
+        if (fs.statSync(full).isFile()) return path.relative(ws.root, full);
+        return ws.walk(dir, { depth: 1 }).map(e => e.relative + (e.directory ? '/' : '')).join('\n');
+      }).join('\n') || '(folder kosong)' };
+    }
+    let bin = command, prepared = args;
+    if (command === 'git') {
+      prepared = await prepareGit(args, policy.allowGitWrite);
+      if (!prepared) return { code: 0, output: '(tidak ada file aman untuk diff)' };
+    } else {
+      validateTaskArgs(args);
+      if (command === 'node') {
+        if (!args.length || args[0].startsWith('-')) throw new Error('node harus menjalankan file proyek eksplisit.');
+        ws.resolve(args[0]);
+        if (args.some(x => /^(-e|-p|-r|--eval|--print|--require|--import|--loader|--experimental-loader)(=|$)/.test(x))) throw new Error('Inline eval/loader Node ditolak.');
+      }
+      if (command === 'python3') {
+        if (!args.length || args[0].startsWith('-')) throw new Error('python3 harus menjalankan file proyek eksplisit. Gunakan pytest untuk test.');
+        ws.resolve(args[0]);
+      }
+      if (command === './gradlew') bin = dockerImage ? './gradlew' : ws.resolve('gradlew');
+    }
+    if (dockerImage) {
+      const container = `zt-${crypto.randomUUID()}`;
+      containers.add(container);
+      const dockerArgs = ['run', '--name', container, '--rm', '--network=none', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--memory=512m', '--cpus=1', '--pids-limit=128',
+        '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, '-e', 'HOME=/tmp', '-v', `${ws.root}:/workspace:rw`, '-w', '/workspace', dockerImage, bin, ...prepared];
+      try { return await launch('docker', dockerArgs); }
+      finally { await run('docker', ['rm', '-f', container], { cwd: ws.root, timeout: 5000 }).catch(() => {}); containers.delete(container); }
+    }
+    return launch(bin, prepared);
+  }
+  async function shutdown() {
+    closing = true;
+    for (const child of children) {
+      try { process.platform === 'win32' ? child.kill('SIGKILL') : process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+    }
+    await Promise.all([...containers].map(name => run('docker', ['rm', '-f', name], { cwd: ws.root, timeout: 1500 }).catch(() => {})));
+  }
+  return { execute, shutdown };
+}

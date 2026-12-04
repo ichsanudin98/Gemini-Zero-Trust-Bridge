@@ -1,0 +1,59 @@
+# Architecture
+
+```text
+Gemini / ChatGPT / Claude (untrusted page)
+                 |
+    provider adapter (assistant responses, editor, send, streaming)
+                 |
+ content.js -> core/{protocol,queue,automation,history} -> closed widget
+                 | Chrome runtime messages; no token
+           background.js
+     session pool + per-tab binding/policy + session history
+                 | authenticated POST to 127.0.0.1 only
+           server/server.mjs
+     identity + dedupe + serialized operations + preview approvals
+                 |
+       lib/workspace.mjs        lib/commands.mjs
+       jail, hash, diff, write  argument policy, async process, Docker
+```
+
+## Modules and extension loading
+
+The manifest loads classic scripts in dependency order into Chrome's isolated content-script world. `ZT` is an isolated-world namespace, not an API exposed through `window.postMessage`. The MV3 worker uses `importScripts` for shared registry/protocol/policy definitions. No bundler, remote script, framework, or runtime package is required.
+
+`providers/registry.js` is the exact-origin allowlist shared with the worker and popup. `common.js` implements verified editor insertion and send acceptance; provider files supply selectors. Adapters expose capabilities and diagnostics. Unsupported/missing controls never authorize another provider or enable a shell fallback.
+
+## Identity and cancellation
+
+- `workspaceId`: SHA256 of canonical workspace path, supplied by the server.
+- `serverId`: random per-process UUID. New instance means reconnect.
+- `bindingId`: random UUID for each tab rebind, created by the background worker.
+- `provider`, `path`, `conversationId`: derived from the sender's currently observed tab URL. New-chat routes include Chrome's document ID, avoiding reuse across document loads.
+- `requestId`: model-supplied unique ID, validated by extension and server.
+
+The content queue captures the identity at scan time and increments its generation on context changes. The worker verifies sender extension, top frame, provider origin, actual current tab URL, and binding for every history/preview/execution message. It reconstructs the server context rather than forwarding arbitrary content-script context.
+
+Navigation is monitored every 500 ms. Execution and insertion also check synchronously against `location.pathname` and fetch fresh worker state. An old in-flight operation can finish in its original workspace; its result cannot be inserted into a new context. Pending requests are discarded on rebind/navigation. A dispatched operation is not rolled back.
+
+## Tool lifecycle
+
+```text
+PENDING -> PREVIEWING -> PENDING (approved diff available) -> RUNNING
+PENDING (read/exec) -------------------------------------> RUNNING
+RUNNING -> READY / ERROR -> INSERTED / SENT / REJECTED / SKIPPED log
+RUNNING -> uncertain ERROR -> Check Result (same request ID)
+```
+
+The scanner only parses assistant code blocks, waits for idle plus stable text, and deduplicates IDs using SHA256 payload fingerprints. Initial history cannot auto-run. Automatic eligibility requires a newly observed latest assistant response after a trusted send, with local Pause and a worker-enforced budget. The worker rejects automatic CLI requests even if an adapter is mistaken.
+
+Preview approvals bind full tool arguments and context to the exact original file SHA256 and proposed contents, expire in five minutes, and are single-use. `expectedHash` is mandatory (`missing` for creation). At apply time, the server rechecks jail and file version, then uses a temporary file and same-directory rename. These checks protect against normal concurrent editing, not a hostile local OS user racing filesystem syscalls.
+
+The server registers a request's promise before execution. Concurrent identical IDs share that promise; changed payloads using the same ID are rejected. Failures are cached too. Operations run in one promise queue while health/config requests stay responsive. This is process-lifetime idempotency, not crash-proof exactly-once execution.
+
+## Storage and output
+
+Credentials, binding policies, histories, notes and budgets live under `bridgeV2` in `chrome.storage.session`, restricted to trusted extension contexts. The content script accesses scoped histories through worker messages. No new state is written into the provider's localStorage/sessionStorage. Existing v1 page storage is not imported or erased.
+
+Histories retain at most eight workspace/provider/conversation scopes, each with up to 40 logs and 500 completed IDs, with a 350,000-character serialized budget per scope. History merges completed IDs across writers and a log epoch prevents stale tabs from restoring cleared logs. Large argument strings are abbreviated in logs; request fingerprints remain full-content SHA256. Clearing logs preserves completed IDs. Wipe removes extension session data; it does not stop the local server. Provider chats and copied/exported outputs have their own retention outside the bridge.
+
+The widget uses text nodes for model arguments/output/diffs. Only its static template uses `innerHTML`. Trusted browser events guard user actions, including destructive Git confirmation. Editor insertion is verified against the complete expected draft, and automatic insertion requires an empty editor. A send is dispatched once and observed; an uncertain click result pauses instead of retrying.

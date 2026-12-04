@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+
+function harness() {
+  let storage = {}, listener;
+  const tabs = { 1: { id: 1, url: 'https://gemini.google.com/app/one' }, 2: { id: 2, url: 'https://chatgpt.com/c/two' }, 3: { id: 3, url: 'https://claude.ai/chat/three' } };
+  const calls = [], ext = 'a'.repeat(32), popup = { id: ext, url: `chrome-extension://${ext}/popup.html` };
+  const health = { ok: true, protocolVersion: 2, workspace: 'demo', workspaceId: 'workspace', serverId: 'server', profile: 'strict', allowedCommands: ['git', 'ls'] };
+  const chrome = {
+    runtime: { id: ext, getURL: p => `chrome-extension://${ext}/${p}`, onMessage: { addListener: fn => { listener = fn; } } },
+    storage: { session: { setAccessLevel: async () => {}, get: async key => structuredClone({ [key]: storage[key] }), set: async data => { Object.assign(storage, structuredClone(data)); } } },
+    tabs: { get: async id => structuredClone(tabs[id]), query: async () => Object.values(tabs), sendMessage: async () => {}, onRemoved: { addListener: () => {} } },
+  };
+  const ctx = vm.createContext({ chrome, crypto, console, URL, AbortController, setTimeout, clearTimeout, fetch: async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return { ok: true, json: async () => url.endsWith('/health') || url.endsWith('/config') ? structuredClone(health) : { ok: true, output: 'executed', approvalId: 'preview' } };
+  } });
+  ctx.importScripts = (...files) => files.forEach(file => vm.runInContext(fs.readFileSync(new URL(`../extension/${file}`, import.meta.url), 'utf8'), ctx));
+  vm.runInContext(fs.readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8'), ctx);
+  const sender = id => ({ id: ext, frameId: 0, tab: tabs[id], documentId: `doc-${id}`, origin: new URL(tabs[id].url).origin, url: tabs[id].url });
+  const send = (message, from = popup) => new Promise(resolve => listener(message, from, resolve));
+  const connect = id => send({ type: 'CONNECT_SESSION', port: 43110, token: 'b'.repeat(64), bindTabId: id });
+  const state = async id => (await send({ type: 'GET_TAB_STATE' }, sender(id))).state;
+  return { send, sender, connect, state, tabs, calls, health, popup };
+}
+
+test('background accepts all three providers, keeps tokens private, refuses content config', async () => {
+  const h = harness();
+  for (const id of [1, 2, 3]) assert.equal((await h.connect(id)).ok, true);
+  assert.equal((await h.state(1)).provider, 'gemini'); assert.equal((await h.state(2)).provider, 'chatgpt'); assert.equal((await h.state(3)).provider, 'claude');
+  assert.doesNotMatch(JSON.stringify(await h.state(1)), /bbbbbbbb/);
+  assert.doesNotMatch(JSON.stringify(await h.send({ type: 'GET_POPUP_STATE', activeTabId: 1 })), /bbbbbbbb/);
+  assert.equal((await h.send({ type: 'UPDATE_CONFIG', port: 43110, profile: 'web' }, h.sender(1))).ok, false);
+  assert.equal((await h.send({ type: 'GET_TAB_STATE' }, { ...h.sender(1), frameId: 1 })).ok, false);
+  assert.equal((await h.send({ type: 'GET_POPUP_STATE' }, { ...h.popup, url: 'chrome-extension://other/popup.html' })).ok, false);
+});
+test('binding and navigation invalidate old calls and reset Auto-Allow', async () => {
+  const h = harness(); await h.connect(1);
+  const context = await h.state(1), call = { id: 'one', tool: 'list_files', args: {} };
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: context.bindingId, autoPolicy: { autoRead: true } });
+  await h.send({ type: 'BIND_TAB', tabId: 1, port: 43110 });
+  assert.equal((await h.send({ type: 'EXECUTE_TOOL', context, call }, h.sender(1))).ok, false);
+  const next = await h.state(1); assert.equal(next.autoPolicy.autoRead, false);
+  h.tabs[1].url = 'https://gemini.google.com/app/other';
+  assert.equal((await h.send({ type: 'EXECUTE_TOOL', context: next, call }, h.sender(1))).ok, false);
+});
+test('per-binding auto budgets are enforced in background and emergency off is local', async () => {
+  const h = harness(); await h.connect(1); await h.connect(2);
+  const c = await h.state(1);
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: c.bindingId, autoPolicy: { autoRead: true, autoEdit: true, maxSteps: 1 } });
+  assert.equal((await h.state(2)).autoPolicy.autoRead, false);
+  const execute = (id, tool = 'read_file') => h.send({ type: 'EXECUTE_TOOL', context: c, call: { id, tool, args: { filePath: 'README.md' } }, isAuto: true }, h.sender(1));
+  assert.equal((await execute('first')).ok, true);
+  assert.equal((await execute('first')).ok, true, 'same ID retry does not spend budget');
+  assert.equal((await execute('second')).ok, false);
+  assert.equal((await execute('cli', 'run_command')).ok, false);
+  await h.send({ type: 'RESET_AUTO_STEPS', context: c }, h.sender(1));
+  assert.equal((await execute('second')).ok, true);
+  await h.send({ type: 'DISABLE_AUTO_EMERGENCY', context: c }, h.sender(1));
+  assert.equal((await execute('third')).ok, false);
+});
+test('history stays in extension store, is scoped and Wipe All clears it', async () => {
+  const h = harness(); await h.connect(1); await h.connect(2);
+  const c = await h.state(1);
+  assert.equal((await h.send({ type: 'SAVE_HISTORY', context: c, seen: [['one', 'signature']], logs: [], notes: 'progress' }, h.sender(1))).ok, true);
+  assert.equal((await h.send({ type: 'GET_HISTORY', context: c }, h.sender(1))).history.notes, 'progress');
+  assert.equal((await h.send({ type: 'GET_HISTORY', context: await h.state(2) }, h.sender(2))).history.notes, '');
+  await h.send({ type: 'WIPE_SESSION', port: 'ALL' });
+  assert.equal((await h.state(1)).bound, false);
+});
+test('history merges completed IDs and stale writers cannot resurrect cleared logs or notes', async () => {
+  const h = harness(); await h.connect(1); const context = await h.state(1);
+  const first = { call: { id: 'one', tool: 'list_files', args: {} }, status: 'INSERTED' };
+  const save = body => h.send({ type: 'SAVE_HISTORY', context, ...body }, h.sender(1));
+  await save({ seen: [['one', 'hash1']], logs: [first], notes: 'explicit note', logEpoch: 0 });
+  const clear = await save({ seen: [], logs: [], clearLogs: true, logEpoch: 0 });
+  assert.equal(clear.history.logEpoch, 1);
+  const stale = await save({ seen: [['two', 'hash2']], logs: [first], logEpoch: 0 });
+  assert.equal(stale.history.logs.length, 0); assert.equal(stale.history.seen.length, 2);
+  assert.equal(stale.history.notes, 'explicit note');
+});

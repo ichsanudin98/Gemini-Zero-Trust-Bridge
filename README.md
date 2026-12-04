@@ -1,174 +1,151 @@
-# 🛡️ Gemini Zero-Trust Bridge
+# Zero-Trust Bridge v2
 
-A **zero-trust, zero-dependency** bridge that connects **Gemini Web Chat** (`gemini.google.com`) to your local workspace—giving you an Antigravity/Claude-Code-style local coding workflow using your existing Gemini web session, without API keys, third-party proxies, or unverified background execution.
+A zero-runtime-dependency bridge from **Gemini Web, ChatGPT Web, and Claude Web** to a local workspace. It uses the browser session you already have, a Manifest V3 extension, and a Node.js server bound to `127.0.0.1`. No model API key or third-party proxy is required.
 
----
+The original Gemini integration is the working baseline. ChatGPT and Claude adapters are implemented and covered by representative browser fixtures; authenticated end-to-end testing on those two services is still required before treating their current DOM compatibility as verified. Provider page changes can require adapter updates.
 
-## ✨ Key Features
+## What changed in v2
 
-- **Zero External Dependencies:** Pure Node.js (`node:*` built-ins) server and vanilla Manifest V3 Chrome Extension—no `npm install` required.
-- **6-Layer Zero-Trust Security Architecture:**
-  - **RAM-Only Ephemeral Credentials:** 256-bit CSPRNG session tokens generated per run and stored exclusively in `chrome.storage.session` (wiped automatically when the browser closes).
-  - **Strict Origin & Host Binding:** Binds strictly to `127.0.0.1`, validates `Host` and `chrome-extension://<ID>` origins (supports multiple Chrome profiles), and verifies tokens via `crypto.timingSafeEqual`.
-  - **Isolated UI & Trusted Clicks:** Floating approval widget runs inside a **Closed Shadow DOM** and enforces `event.isTrusted === true` to prevent page scripts from spoofing approvals.
-  - **Workspace & Symlink Jail:** Every file operation resolves `fs.realpathSync`, blocking `../` path traversal, outbound symlinks, and sensitive files (`.env*`, `.git/`, `.pem`, `.key`, `id_rsa`, credentials).
-  - **No-Shell Execution & Command Allowlists:** Uses `spawnSync` with `shell: false`, live-switchable CLI profiles (`strict`, `web`, `mobile`, `go`, `python`), and optional Docker isolation (`--network=none`).
-  - **Git Guardrails:** `git push` and raw OS `rm` are permanently blocked at the server level; `git commit` and `git rm` require explicit visual checkbox confirmation in the widget.
-- **Interactive CLI Manager (`zt-bridge.sh`):**
-  - Start, stop, restart, force-kill, inspect status, and tail live audit logs from a single menu or quick subcommands.
-  - Stores runtime PID/logs in Linux RAM disk (`/dev/shm`, `umask 077`), keeps personal defaults outside the repo (`~/.config/gemini-zt-bridge.conf`), and auto-copies the session token to your clipboard.
-- **Built-In Workflow Ergonomics:**
-  - **Live Session Settings:** Switch CLI profiles and toggle Git write permissions on the fly from the extension popup without restarting the server.
-  - **Pending & Audit Log Tabs:** Color-coded status cards (`Pending`, `Ready to Send`, `Done`, `Rejected`, `Error`) with collapsible execution history and anti-rescan persistence across page refreshes.
-  - **Cross-Account / Cross-Tab Handoff:** One-click **Handoff** button packages recent chat context, tool history, and `.ai-handoff.md` instructions so you can seamlessly switch accounts when hitting rate limits.
-  - **Anti-Hang Output Guard:** Smart line pagination for `read_file`, head/tail truncation for long CLI outputs, atomic paste insertion, and `.txt` export for large payloads.
+- Shared protocol, queue, automation, history, and widget modules; separate provider adapters.
+- Per-tab workspace binding with an independent Auto-Allow policy, reset on rebind.
+- Assistant-only scanning, streaming detection, stable-JSON delay, and manual-only initial history.
+- Workspace/server/conversation/request identity checks; stale binding and navigation cancellation.
+- Full diff preview before manual edits; required file SHA256 and a single-use, expiring approval.
+- Server-side request deduplication, including concurrent requests and uncertain-result checks.
+- Extension-only session history, portable cross-provider handoff, and editable handoff notes.
+- Asynchronous CLI with time/output limits, serialized operations, and responsive health/config.
+- Restricted `ls` and Git arguments, explicit file staging, pre-commit sensitive-path checks.
+- Adapter diagnostics, Copy / `.txt` fallbacks, draft protection, Pause and Off controls.
 
----
+## Requirements
 
-## 🏗️ Architecture
+- Node.js 18+ (tested here with Node.js 24).
+- Chrome or another Chromium browser supporting MV3 and `chrome.storage.session`.
+- Git for Git commands; Bash for the optional manager.
+- Optional Docker with an image containing the commands your selected profile needs.
+- Optional `wl-copy`, `xclip`, `xsel`, or `pbcopy` for manager clipboard integration.
 
-```text
-┌─────────────────────────┐      ┌──────────────────────────────┐      ┌─────────────────────────────┐
-│   gemini.google.com     │      │  Chrome Extension (MV3)      │      │  Local Node.js Server       │
-│  (Untrusted Web Page)   │      │                              │      │  (127.0.0.1:43110)          │
-│                         │      │  ┌────────────────────────┐  │      │                             │
-│  Emits JSON tool block ─┼─────►│  │ content.js             │  │      │  • Host & Origin Check      │
-│                         │      │  │ (Closed Shadow DOM +   │  │      │  • timingSafeEqual Token    │
-│  Receives [TOOL_RESULT]◄┼──────┼──┤  Human Approval UI)    │  │      │  • Workspace & Symlink Jail │
-└─────────────────────────┘      │  └───────────┬────────────┘  │      │  • Allowlist CLI / Docker   │
-                                 │              │ (No Token)    │      └──────────────▲──────────────┘
-                                 │              ▼               │                     │
-                                 │  ┌────────────────────────┐  │   Bearer Token      │
-                                 │  │ background.js + popup  ├──┼─────────────────────┘
-                                 │  │ (RAM Session Storage)  │  │   (POST /health, /config, /execute)
-                                 │  └────────────────────────┘  │
-                                 └──────────────────────────────┘
-```
+No `npm install` is needed to run the bridge or its Node tests.
 
----
+## Setup
 
-## 📁 Project Structure
-
-```text
-Gemini-Zero-Trust-Bridge/
-├── zt-bridge.sh           # Interactive manager (start/stop/restart/logs/kill/config)
-├── server/
-│   └── server.mjs         # Zero-dependency local Node.js bridge server
-└── extension/
-    ├── manifest.json      # Manifest V3 minimal-permission config
-    ├── background.js      # Isolated service worker (RAM token holder)
-    ├── content.js         # Closed Shadow DOM HITL widget & JSON scanner
-    ├── popup.html         # Pairing & live settings UI
-    └── popup.js           # Popup logic & /config sync
-```
-
----
-
-## 🚀 Quick Start
-
-### Prerequisites
-- **Node.js** v18+ (v20/v22/v24 recommended)
-- **Google Chrome** or any Chromium-based browser (Brave, Edge, Arc)
-- *(Optional)* **Docker** if you want sandboxed CLI execution via `--docker`
-- *(Optional, Linux)* `xclip` or `wl-clipboard` for automatic token copy in `zt-bridge.sh`
-
-### 1. Load the Chrome Extension
-1. Open `chrome://extensions/` in your browser.
-2. Enable **Developer mode** (top right).
-3. Click **Load unpacked** and select the `extension/` directory from this repository.
-4. Click the **Gemini Zero-Trust Bridge** icon in your toolbar and copy your **Extension ID**.
-
-### 2. Start the Local Bridge Server
-
-#### Option A: Interactive Manager (Recommended on Linux/macOS)
-Make the script executable once, then run it:
+1. Open `chrome://extensions`, enable Developer mode, select **Load unpacked**, and choose `extension/`.
+2. Open the extension popup and use **Copy ID**.
+3. Start a workspace server:
 
 ```bash
-chmod +x ./zt-bridge.sh
+node server/server.mjs --workspace "/path/to/project" --ext-id "YOUR_EXTENSION_ID"
+```
+
+Or use the manager:
+
+```bash
 ./zt-bridge.sh
+./zt-bridge.sh start "/path/to/project"
+./zt-bridge.sh start "/path/to/another-project"
 ```
 
-On first run, select **1) Start Server** and enter your Chrome Extension ID and target workspace path. Your defaults are saved outside the repo at `~/.config/gemini-zt-bridge.conf`, and the randomized session token is automatically copied to your clipboard.
+The manager finds an available port for each workspace. Direct CLI users must assign a different `--port` to each concurrent server. Multiple browser profiles can be registered with comma-separated extension IDs.
 
-**Optional shell alias (`~/.bashrc` or `~/.zshrc`):**
+4. Open `gemini.google.com`, `chatgpt.com`, or `claude.ai` and log in normally if needed.
+5. In the popup, enter the server's port and session token, then **Connect & Bind Tab Ini**.
+6. Use **Prompt** in the floating widget, paste it into the provider's chat, and send.
+7. Review each tool request. For file edits, click **Preview Diff**, inspect the complete diff, then **Approve Diff & Apply**. After execution, **Insert Output** and send the draft.
+
+The same workspace can be bound to tabs on different providers. Server operations are serialized, and file hashes detect edits made since another provider read a file. CLI profile and Git Write settings belong to the server and affect every tab using that server.
+
+### Upgrade from v1
+
+Restart the Node server, reload the unpacked extension, and reload existing provider tabs. The v2 popup requires a v2 server. Reconnect each workspace, bind each tab again, and send a freshly copied Prompt. v1 credentials/policies are not migrated into v2; Auto-Allow starts OFF. Manager config/runtime paths retain their old `gemini-zt-bridge` names so existing defaults continue working.
+
+## Tools and protocol
+
+The JSON envelope remains `__agent_bridge__: "v1"`; the server transport/identity protocol is version 2. Every call needs a new ID. The extension constructs the transport identity and never exposes the bearer token to the page or content script.
+
+```json
+{
+  "__agent_bridge__": "v1",
+  "id": "read_001",
+  "tool": "read_file",
+  "args": { "filePath": "src/app.js", "startLine": 1, "endLine": 250 }
+}
+```
+
+| Tool | Arguments and limits |
+| --- | --- |
+| `list_files` | `dir`, `depth` 1–4; up to 250 entries |
+| `read_file` | `filePath`, optional `startLine`/`endLine`; default 250, maximum 400 lines; file ≤512 KB; returns full-file SHA256 |
+| `search_text` | `query` (at least two characters), `dir`; up to 100 matches; skips binary/large files and ignored directories |
+| `patch_file` | `filePath`, unique nonempty `oldText`, `newText`, required `expectedHash` from `read_file` |
+| `write_file` | `filePath`, `content`, required `expectedHash` (current file SHA256, or `"missing"` for a new file); UTF-8 result ≤1 MB |
+| `run_command` | `command`, string-array `args`; allowed by active profile; always manually approved |
+
+Edit previews expire after five minutes. A changed file, mismatched payload/context, or missing preview is rejected. After a definitive tool failure, read/inspect again and issue a **new call ID**. For a timeout with uncertain execution status, use **Check Result**: it reuses the original ID and retrieves the server's cached/in-flight result rather than repeating the action.
+
+Request deduplication lasts for the server process lifetime (up to 5,000 IDs, then fail closed). It is not a durable transaction log across server restarts. Completed/rejected/skipped IDs also persist in extension session history, bounded to 500 per retained conversation.
+
+## Auto-Allow
+
+Auto-Allow belongs to a **tab binding**, not the entire extension. Switching workspace or reconnecting a new server instance resets it to OFF. Browser shutdown clears it.
+
+- **Read:** automatically runs `list_files`, `read_file`, and `search_text`.
+- **Edit:** automatically previews and applies file changes without a click on each diff. Required hashes and server path checks still apply.
+- **Auto-Insert:** inserts results only into an empty, ready editor.
+- **Auto-Send:** implies Auto-Insert, verifies the exact draft, and clicks Send once. Uncertain send acceptance pauses the loop without retrying the click.
+- **Step limit:** enforced in both content script and background. A trusted manual send, manual approval/insertion, or Resume resets the budget.
+- **Pause:** stops subsequent automatic actions on this tab. **Off:** disables this binding's policy.
+
+Existing response history is manual-only after mounting, navigation, or rebind. Automatic processing is armed by a trusted manual send, or by the next send in an already active automatic loop. A call must be in the latest new assistant response after a newly observed user turn, the provider must appear idle, and JSON must remain unchanged for at least 1.2 seconds. A provider's undetected streaming state can still defeat a DOM-based heuristic: use manual approval when unsure.
+
+Pause/Off and navigation cannot undo operations that have already been dispatched. They prevent subsequent automatic steps and insertion into a changed context.
+
+## CLI profiles
+
+| Profile | Commands |
+| --- | --- |
+| `strict` | `git`, workspace-restricted `ls` listing |
+| `web` | strict + `npm`, `npx`, `node` |
+| `mobile` | strict + `./gradlew` |
+| `go` | strict + `go` |
+| `python` | strict + `pytest`, `python3` |
+
+`git push` and direct `rm` are rejected. Git writes require the popup toggle. `git add`/`git rm` accept explicit relative files, never `.`, directories, wildcard/pathspec arguments, or sensitive paths. Commit only accepts `git commit -m "message"` and rejects an index containing sensitive paths. Commit/rm require an extra trusted checkbox in the widget. Git log/show are metadata-only; Git diff suppresses external diff/textconv and excludes sensitive tracked paths. Linked Git worktrees and repositories with custom clean/smudge/process filters are rejected by this Git wrapper.
+
+**Build tools execute project code.** With Docker OFF they run as your OS user and can read/write outside the workspace through that code. `shell: false` and argument checks are not a process sandbox. Only approve trusted project scripts. Docker limits process access/network, but mounts the **entire workspace read/write**, including sensitive files. See [security boundaries](docs/SECURITY.md).
+
 ```bash
-echo 'alias ztbridge="$HOME/path/to/Gemini-Zero-Trust-Bridge/zt-bridge.sh"' >> ~/.bashrc
-source ~/.bashrc
+node server/server.mjs --workspace "/path/to/project" --ext-id "YOUR_EXTENSION_ID" --docker node:22-alpine
 ```
 
-**Quick CLI subcommands:**
-```bash
-ztbridge            # Open interactive menu
-ztbridge start      # Start server in background with saved defaults & auto-copy token
-ztbridge stop       # Stop server & wipe RAM logs/token
-ztbridge restart    # Restart server & generate a fresh session token
-ztbridge status     # Show active session info & re-copy token
-ztbridge logs       # Tail live audit log (Ctrl+C exits view without stopping server)
-ztbridge kill       # Force kill all server.mjs processes
-ztbridge config     # Edit default Extension ID(s), workspace, port, or Docker image
-```
+The image must already be available and contain the necessary commands. Containers run without network, with dropped capabilities and resource limits, using the host UID/GID. Toolchains may need a prepared image/cache and writable paths. The Docker Go-profile fixture was exercised with the locally available `golang:alpine` image, including network isolation, UID, writable mount, timeout and cleanup. Other images/toolchains still need their own acceptance checks.
 
-#### Option B: Direct Node.js CLI (Cross-Platform / Windows)
-Run the server directly pointing to the target project directory:
+## Handoff and diagnostics
+
+Use **Catatan handoff** to record goal, progress, validation, and next steps, then **Handoff** to copy the common protocol plus notes, recent tools, and recent conversation excerpts. Bind the same workspace on the destination provider, paste the handoff, and send. The model is instructed to verify `.ai-handoff.md`/`PROGRESS.md` and Git state; the widget does not read those files itself.
+
+**Diagnostik** reports the detected editor, send control, assistant responses, draft, and generation state. Missing/changed provider selectors should degrade to manual Copy / `.txt`, not repeated send attempts. Logs support Copy, `.txt`, and Re-Insert. Output insertion is limited to 16,000 characters; server output is bounded to roughly 14,000 characters.
+
+## Manager commands
 
 ```bash
-node server/server.mjs \
-  --workspace "/path/to/your/target-project" \
-  --ext-id "<YOUR_EXTENSION_ID>"
+./zt-bridge.sh start [workspace] [port]
+./zt-bridge.sh status [port]
+./zt-bridge.sh logs [port]
+./zt-bridge.sh restart [port]
+./zt-bridge.sh stop [port|all]
+./zt-bridge.sh kill
+./zt-bridge.sh config
 ```
 
-> **Multiple Chrome Profiles:** Pass comma-separated Extension IDs: `--ext-id "<ID_PROFILE_A>,<ID_PROFILE_B>"`
+Restart preserves the session's workspace, port, and Docker selection, creates a new token, and requires reconnecting the extension. `kill` targets only sessions tracked by this manager. Runtime logs/PIDs/metadata use a private `/dev/shm` directory when available, otherwise `/tmp` (which is not guaranteed to be RAM). Personal defaults remain at `${XDG_CONFIG_HOME:-~/.config}/gemini-zt-bridge.conf`. `ZT_BRIDGE_RUNTIME_DIR` can override the runtime location and `ZT_BRIDGE_NO_CLIPBOARD=1` disables clipboard writes (useful for isolated tests/headless use). Logs contain the startup token and execution metadata; stop removes managed runtime files. The system clipboard is not cleared automatically.
 
-> **Optional Docker Sandbox:** Run all allowlisted CLI commands inside an isolated container with no internet access:
-> ```bash
-> node server/server.mjs \
->   --workspace "/path/to/your/target-project" \
->   --ext-id "<YOUR_EXTENSION_ID>" \
->   --docker node:22-alpine
-> ```
+## Development and validation
 
-### 3. Pair & Start Coding
-1. Copy the **Session Token** (already in your clipboard if using `zt-bridge.sh`).
-2. Open the **Gemini Zero-Trust Bridge** popup in Chrome, paste the token, and click **Connect**.
-3. *(Optional)* Under **Live Session Settings**, select a CLI profile (`Strict`, `Web`, `Mobile`, `Go`, `Python`) or enable `git add / commit / rm`.
-4. Open [gemini.google.com](https://gemini.google.com), click **Prompt** on the floating **🛡️ ZT Bridge** widget, paste it into the chat, and send.
+```bash
+node tests/check.mjs
+node --test tests/*.test.mjs
+node tests/serve-fixtures.mjs
+# Open http://127.0.0.1:43199/tests/browser-tests.html
+```
 
----
-
-## 🛠️ Available Tools
-
-| Tool | Description | Approval Level |
-| :--- | :--- | :--- |
-| `list_files` | Lists files and directories within the workspace (depth 1–4) | Read-Only |
-| `read_file` | Reads line-numbered file slices (default 250 lines per call) | Read-Only |
-| `search_text` | Case-insensitive text search across non-binary workspace files | Read-Only |
-| `patch_file` | Replaces an exact unique text block in an existing file | Write |
-| `write_file` | Creates or overwrites a file inside the workspace (max 1 MB) | Write |
-| `run_command` | Executes allowlisted commands (`shell: false`) with extra confirmation for `git commit` / `git rm` | Exec |
-
----
-
-## 🔄 Cross-Account / Session Handoff
-
-When hitting Gemini chat limits or switching accounts:
-1. Click **Handoff** in the top-right corner of the **🛡️ ZT Bridge** widget.
-2. Open a new Gemini tab (or another paired Chrome profile).
-3. Paste (`Ctrl+V` / `Cmd+V`) and send—the new session automatically receives the protocol rules, recent tool log, and conversation context, and checks `.ai-handoff.md` + `git status` to resume seamlessly.
-
----
-
-## 🔒 Security Model & Threat Boundaries
-
-- **What is trusted:** You (physical clicks verified via `event.isTrusted`), the local Node process, and the Chrome Extension's isolated background/popup contexts.
-- **What is untrusted:** Everything rendered inside `gemini.google.com` (including model responses and potential prompt injections).
-- **Hard guarantees:**
-  - The web page content script **never** has access to the session token or `/config` endpoint.
-  - Sensitive patterns (`.env*`, `.git/`, `*.pem`, `*.key`, `id_rsa`, `credentials*.json`) cannot be read, patched, written, or staged.
-  - `git push` and direct `rm` commands are unconditionally rejected by the server.
-  - When using `zt-bridge.sh`, runtime PID/log files stay in RAM (`/dev/shm`, `0600` via `umask 077`) and are deleted on stop or reboot, while user configuration lives outside the git repository (`~/.config/gemini-zt-bridge.conf`).
-
----
-
-## 📄 License
-
-MIT License — see [LICENSE](LICENSE) for details.
+See [architecture](docs/ARCHITECTURE.md) and the [testing / provider acceptance checklist](docs/TESTING.md). Runtime dependencies remain Node built-ins and browser APIs.

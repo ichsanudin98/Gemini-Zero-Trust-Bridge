@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="id">
 <head>
+  <title>Zero-Trust Bridge</title>
   <meta charset="UTF-8" />
   <style>
     body { font-family: system-ui, sans-serif; width: 350px; padding: 12px; background: #0f172a; color: #e2e8f0; margin: 0; }
@@ -46,7 +47,7 @@
 </head>
 <body>
   <h3>
-    <span>🛡️ Gemini Zero-Trust Bridge</span>
+    <span>🛡️ Zero-Trust Bridge</span>
     <button id="copyId" class="secondary mini" title="Copy Chrome Extension ID">Copy ID</button>
   </h3>
 
@@ -55,13 +56,14 @@
   <!-- 1. Tab Binding & Live Settings -->
   <div class="box" id="tabSection">
     <h4>
-      <span>📌 Tab Gemini Aktif</span>
+      <span>📌 Tab Provider Aktif</span>
       <span class="save-badge" id="tabBadge"></span>
     </h4>
-    <div id="notGeminiHint" class="hint" style="display:none;">
-      Buka tab <code>gemini.google.com</code> untuk mengikat workspace ke tab tersebut.
+    <div id="notProviderHint" class="hint" style="display:none;">
+      Buka Gemini, ChatGPT, atau Claude untuk mengikat workspace ke tab tersebut.
     </div>
-    <div id="geminiBindControls">
+    <div id="providerBindControls">
+      <label for="tabWorkspaceSelect">Workspace untuk tab ini</label>
       <select id="tabWorkspaceSelect"></select>
 
       <div id="boundSettings" style="display:none; margin-top:8px; border-top:1px solid #1e293b; padding-top:8px;">
@@ -77,12 +79,13 @@
         <label class="toggle-row toggle-warn">
           <input id="allowGitWrite" type="checkbox" />
           <span>
-            <strong>Izinkan git add, commit &amp; rm</strong>
-            <div class="hint">Tetap wajib konfirmasi manual di widget. <code>git push</code> &amp; <code>rm</code> selalu diblokir.</div>
+            <strong>Izinkan git add, commit &amp; rm (file eksplisit)</strong>
+            <div class="hint">CLI tetap manual. Commit/rm memerlukan checkbox. <code>git push</code> &amp; <code>rm</code> selalu diblokir.</div>
           </span>
         </label>
 
         <div class="policy-info" id="policyInfo">-</div>
+        <p class="hint">Profil build menjalankan kode proyek dengan hak user jika Docker OFF. Izinkan hanya proyek tepercaya.</p>
       </div>
     </div>
   </div>
@@ -99,11 +102,11 @@
       <div class="row">
         <div style="width:90px;">
           <label for="port">Port</label>
-          <input id="port" type="number" value="43110" />
+          <input id="port" type="number" min="1024" max="65535" value="43110" />
         </div>
         <div style="flex:1;">
           <label for="token">Session Token (RAM)</label>
-          <input id="token" type="password" placeholder="Paste token dari terminal..." />
+          <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token dari terminal..." />
         </div>
       </div>
       <div class="row mt">
@@ -115,10 +118,10 @@
   <!-- 3. Auto-Allow Policy -->
   <div class="box">
     <h4>
-      <span>⚡ Auto-Allow (RAM-Only)</span>
+      <span>⚡ Auto-Allow untuk Binding Tab Ini</span>
       <span class="save-badge" id="autoBadge"></span>
     </h4>
-    <div class="hint">Otomatis reset ke OFF saat browser ditutup. <code>run_command</code> selalu wajib manual.</div>
+    <div class="hint">Reset ke OFF saat bind ulang atau browser ditutup. <code>run_command</code> selalu wajib manual.</div>
 
     <label class="toggle-row">
       <input id="autoRead" type="checkbox" />
@@ -127,7 +130,7 @@
 
     <label class="toggle-row toggle-warn">
       <input id="autoEdit" type="checkbox" />
-      <span><strong>Level 2: Auto-Run Edit File</strong> (<code>patch_file</code>, <code>write_file</code>)</span>
+      <span><strong>Level 2: Auto-Run Edit File</strong> (<code>patch_file</code>, <code>write_file</code>)<div class="hint">Menerapkan perubahan tanpa klik tiap diff. Hash file tetap diperiksa.</div></span>
     </label>
 
     <label class="toggle-row">
@@ -139,7 +142,7 @@
       <input id="autoSend" type="checkbox" />
       <span>
         <strong>Level 3: Auto-Send Loop Penuh</strong>
-        <div class="hint">Otomatis insert &amp; klik Kirim di Gemini. Bisa dihentikan kapan saja lewat tombol Pause/Off di widget.</div>
+        <div class="hint">Otomatis insert &amp; klik Kirim di provider. Bisa dihentikan kapan saja lewat tombol Pause/Off di widget.</div>
       </span>
     </label>
 
@@ -154,6 +157,7 @@
     </div>
   </div>
 
+  <script src="providers/registry.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
