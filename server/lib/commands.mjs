@@ -7,6 +7,10 @@ export const PROFILES = {
   strict: ['git', 'ls'], web: ['git', 'ls', 'npm', 'npx', 'node'],
   mobile: ['git', 'ls', './gradlew'], go: ['git', 'ls', 'go'], python: ['git', 'ls', 'pytest', 'python3'],
 };
+export const TOOLCHAINS = { node: ['npm', 'npx', 'node'], python: ['pytest', 'python3'], go: ['go'], gradle: ['./gradlew'] };
+export const PROFILE_CHAINS = { strict: [], web: ['node'], mobile: ['gradle'], go: ['go'], python: ['python'] };
+export const allowedCommands = (policy) => policy.toolchains === undefined ? PROFILES[policy.profile] || []
+  : [...new Set(['git', 'ls', ...policy.toolchains.flatMap(name => TOOLCHAINS[name] || [])])];
 const gitPrefix = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat'];
 
 export function processEnv() {
@@ -129,7 +133,7 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
   }
   async function execute(command, args, policy) {
-    if (!PROFILES[policy.profile]?.includes(command)) throw new Error(`Perintah ditolak pada profil ${policy.profile}.`);
+    if (!allowedCommands(policy).includes(command)) throw new Error('Perintah belum diizinkan. Pilih toolchain di Akses perintah.');
     if (!Array.isArray(args) || args.length > 200 || args.some(x => typeof x !== 'string' || x.includes('\0'))) throw new Error('args harus array string (maksimum 200).');
     if (command === 'ls') {
       const flags = args.filter(x => x.startsWith('-'));

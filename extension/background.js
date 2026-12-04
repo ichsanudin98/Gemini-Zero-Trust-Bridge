@@ -36,7 +36,7 @@ function conversation(sender, url) {
 function stateFor(store, sender, url) {
   const conv = conversation(sender, url), binding = store.bindings[String(sender.tab.id)], s = binding && store.sessions[binding.port];
   return { ...conv, bound: Boolean(s), ...(s ? { port: s.port, workspace: s.workspace, workspaceId: s.workspaceId, serverId: s.serverId,
-    profile: s.profile, allowGitWrite: s.allowGitWrite, dockerMode: s.dockerMode, bindingId: binding.id } : {}),
+    profile: s.profile, toolchains: s.toolchains, allowGitWrite: s.allowGitWrite, dockerMode: s.dockerMode, bindingId: binding.id } : {}),
     autoPolicy: binding?.policy || ZT.defaultPolicy(), policyRevision: binding?.policyRevision || null };
 }
 function scope(context) { return `${context.workspaceId}:${context.provider}:${context.conversationId}`; }
@@ -134,7 +134,8 @@ async function handle(msg, sender) {
   }
   if (msg.type === 'UPDATE_CONFIG') {
     const s = (await getStore()).sessions[msg.port]; if (!s) throw new Error('Sesi tidak ditemukan.');
-    const result = await callServer(s, '/config', { profile: msg.profile, allowGitWrite: msg.allowGitWrite });
+    if (msg.toolchains !== undefined && !Array.isArray(s.toolchains)) throw new Error('Restart server untuk memakai pilihan toolchain, lalu hubungkan kembali.');
+    const result = await callServer(s, '/config', { profile: msg.profile, toolchains: msg.toolchains, allowGitWrite: msg.allowGitWrite });
     if (result.ok && result.serverId === s.serverId) await updateStore(store => {
       if (store.sessions[msg.port]?.serverId === s.serverId) Object.assign(store.sessions[msg.port], result);
     });
@@ -158,7 +159,7 @@ async function handle(msg, sender) {
   const { state, session } = await tabContext(sender, msg.context);
   if (msg.type === 'DISABLE_AUTO_EMERGENCY') {
     await updateStore(store => {
-      const b = store.bindings[sender.tab.id]; if (b?.id === state.bindingId) b.policy = ZT.defaultPolicy();
+      const b = store.bindings[sender.tab.id]; if (b?.id === state.bindingId) b.policy = ZT.offPolicy();
     });
     await notifyTab(sender.tab.id); return { ok: true };
   }
@@ -192,12 +193,13 @@ async function handle(msg, sender) {
     if (!call) throw new Error('Tool call tidak valid.');
     if (msg.isAuto) {
       if (!ZT.autoEligible(call.tool, state.autoPolicy)) throw new Error('Tool tidak diizinkan otomatis; CLI selalu manual.');
-      if (msg.type === 'EXECUTE_TOOL') await updateStore(store => {
+      await updateStore(store => {
         const binding = store.bindings[sender.tab.id];
         if (binding?.id !== state.bindingId || !ZT.autoEligible(call.tool, binding.policy)) throw new Error('Auto-Allow telah dimatikan.');
         const key = `${state.bindingId}:${state.conversationId}`, budget = store.budgets[key] || { ids: [] };
         if (!budget.ids.includes(call.id)) {
-          if (budget.ids.length >= binding.policy.maxSteps) throw new Error('Batas langkah otomatis tercapai. Resume secara manual.');
+          if (binding.policy.maxSteps > 0 && budget.ids.length >= binding.policy.maxSteps) throw new Error('Batas langkah otomatis tercapai. Resume secara manual.');
+          if (budget.ids.length >= 5000) throw new Error('Batas penyimpanan sesi tercapai. Hubungkan ulang workspace.');
           budget.ids.push(call.id); store.budgets[key] = budget;
         }
       });

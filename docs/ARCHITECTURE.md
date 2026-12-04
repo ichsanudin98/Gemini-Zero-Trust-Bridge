@@ -46,9 +46,13 @@ Any inactive card -> SKIPPED log
 RUNNING -> uncertain ERROR -> Check Result (same request ID)
 ```
 
-The scanner only parses assistant code blocks, waits for idle plus stable text, and deduplicates IDs using SHA256 payload fingerprints. Initial history cannot auto-run. Automatic eligibility requires a newly observed latest assistant response after a trusted send, with local Pause and a worker-enforced budget. The worker rejects automatic CLI requests even if an adapter is mistaken.
+The scanner only parses assistant code blocks, waits for idle plus stable text, and deduplicates IDs using SHA256 payload fingerprints. Initial history cannot auto-run. Automatic eligibility requires a newly observed latest assistant response after a trusted send, with local Pause and an optional worker-enforced budget. The worker rejects automatic CLI requests even if an adapter is mistaken.
 
 A result inserted into the editor remains tracked as `IN_DRAFT`. A user-message result header after the originating assistant response reconciles manual sends, including legacy envelopes. Multiple known results in one submitted draft are matched by full payload. Existing submitted receipts are reconciled before automatic execution. Completed results and errors are delivered before new calls; recovery never reruns a completed tool. Preview validation failures become error results so the model can read again and issue a corrected call. Uncertain execution retains Check Result semantics.
+
+Shared mode helpers map Manual/read/edit/custom UI to the same four permission flags. Manual defaults to approved-tool draft insertion without automatic sending; Off disables all flags. `maxSteps: 0` disables the numeric cap. Worker budget IDs cover previews and execution, counting each call ID once. Local failure tracking pauses after three failures per tool/target; intervening reads do not clear edit failures, but a successful edit does. The final error is delivered before pausing.
+
+The server advertises a `toolchains` array and a union of allowed commands. Changes validate atomically; an empty selection revokes project commands. Legacy profile config is mapped to a single toolchain for compatibility. The worker refuses a toolchain update when connected to an older server lacking that field. Git writes stay a separate capability.
 
 A policy revision marks explicit popup changes and resumes the local loop without changing its binding identity. The popup reads the content controller's pause reason, rather than equating enabled permissions with a running loop.
 

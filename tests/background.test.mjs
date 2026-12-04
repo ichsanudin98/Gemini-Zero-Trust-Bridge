@@ -8,7 +8,7 @@ function harness() {
   let storage = {}, listener;
   const tabs = { 1: { id: 1, url: 'https://gemini.google.com/app/one' }, 2: { id: 2, url: 'https://chatgpt.com/c/two' }, 3: { id: 3, url: 'https://claude.ai/chat/three' } };
   const calls = [], ext = 'a'.repeat(32), popup = { id: ext, url: `chrome-extension://${ext}/popup.html` };
-  const health = { ok: true, protocolVersion: 2, workspace: 'demo', workspaceId: 'workspace', serverId: 'server', profile: 'strict', allowedCommands: ['git', 'ls'] };
+  const health = { ok: true, protocolVersion: 2, workspace: 'demo', workspaceId: 'workspace', serverId: 'server', profile: 'strict', toolchains: [], allowedCommands: ['git', 'ls'] };
   const chrome = {
     runtime: { id: ext, getURL: p => `chrome-extension://${ext}/${p}`, onMessage: { addListener: fn => { listener = fn; } } },
     storage: { session: { setAccessLevel: async () => {}, get: async key => structuredClone({ [key]: storage[key] }), set: async data => { Object.assign(storage, structuredClone(data)); } } },
@@ -83,4 +83,24 @@ test('history merges completed IDs and stale writers cannot resurrect cleared lo
   const stale = await save({ seen: [['two', 'hash2']], logs: [first], logEpoch: 0 });
   assert.equal(stale.history.logs.length, 0); assert.equal(stale.history.seen.length, 2);
   assert.equal(stale.history.notes, 'explicit note');
+});
+
+test('unlimited auto runs beyond thirty requests; an explicit limit covers failed previews too', async () => {
+  const h = harness(); await h.connect(1); const context = await h.state(1);
+  const policy = maxSteps => h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: context.bindingId, autoPolicy: { autoRead: true, autoEdit: true, maxSteps } });
+  await policy(0);
+  for (let i = 0; i < 40; i++) assert.equal((await h.send({ type: 'EXECUTE_TOOL', context, isAuto: true, call: { id: `unlimited_${i}`, tool: 'list_files', args: {} } }, h.sender(1))).ok, true);
+  await policy(1);
+  const call = { id: 'preview1', tool: 'patch_file', args: { filePath: 'a', oldText: 'a', newText: 'b', expectedHash: 'hash' } };
+  assert.equal((await h.send({ type: 'PREVIEW_TOOL', context, isAuto: true, call }, h.sender(1))).ok, true);
+  assert.equal((await h.send({ type: 'EXECUTE_TOOL', context, isAuto: true, call }, h.sender(1))).ok, true, 'preview and execution share one step');
+  assert.equal((await h.send({ type: 'PREVIEW_TOOL', context, isAuto: true, call: { ...call, id: 'preview2' } }, h.sender(1))).ok, false);
+});
+test('toolchain updates are forwarded and an old server gives an actionable upgrade error', async () => {
+  const h = harness(); await h.connect(1);
+  assert.equal((await h.send({ type: 'UPDATE_CONFIG', port: 43110, toolchains: ['node', 'python'], allowGitWrite: false })).ok, true);
+  assert.deepEqual(h.calls.at(-1).body.toolchains, ['node', 'python']);
+  delete h.health.toolchains; await h.connect(2);
+  const result = await h.send({ type: 'UPDATE_CONFIG', port: 43110, toolchains: ['go'] });
+  assert.equal(result.ok, false); assert.match(result.error, /Restart server/);
 });

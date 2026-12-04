@@ -64,3 +64,22 @@ test('automation records a reason and explicit resume clears it', () => {
   a.pause('Draft belum kosong.', 'delivery'); assert.equal(a.paused, true); assert.equal(a.pauseKind, 'delivery');
   a.resume(); assert.equal(a.reason, ''); assert.equal(a.paused, false);
 });
+
+test('work modes match their descriptions and default to an unlimited manual workflow', () => {
+  const z = core(), policy = z.defaultPolicy();
+  assert.equal(z.policyMode(policy), 'manual'); assert.equal(policy.autoInsert, true); assert.equal(policy.maxSteps, 0);
+  assert.equal(z.modePolicy('read').autoEdit, false); assert.equal(z.modePolicy('edit').autoSend, true);
+  assert.equal(z.policyMode(z.normalizePolicy({ autoRead: true })), 'custom');
+  assert.equal(z.policyLabel(z.offPolicy()), 'Otomatisasi mati');
+  const a = new z.Automation(); a.steps = 500; assert.equal(a.permitted(z.modePolicy('edit')), true);
+  assert.equal(z.normalizePolicy({ maxSteps: 5 }).maxSteps, 5, 'existing explicit limits are preserved');
+});
+test('repeated edit failures survive intervening reads and pause after three failures', () => {
+  const z = core(), a = new z.Automation(), call = { tool: 'patch_file', args: { filePath: 'README.md' } };
+  assert.equal(a.record(call, { ok: false }), '');
+  a.record({ tool: 'read_file', args: call.args }, { ok: true });
+  assert.equal(a.record(call, { ok: false }), '');
+  assert.match(a.record(call, { ok: false }), /gagal 3 kali/);
+  a.record(call, { ok: true }); assert.equal(a.record(call, { ok: false }), '');
+  a.reset(); assert.equal(a.failures.size, 0);
+});

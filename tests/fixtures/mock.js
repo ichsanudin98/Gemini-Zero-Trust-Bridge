@@ -12,7 +12,7 @@ Object.defineProperty(ZT, 'createWidget', { configurable: true, set(factory) {
     return widget;
   } });
 } });
-let fixturePolicy = ZT.defaultPolicy(), fixturePolicyRevision = 0, fixturePreviewError = null, fixtureAcceptSend = true;
+let fixturePolicy = ZT.offPolicy(), fixturePolicyRevision = 0, fixturePreviewError = null, fixtureAcceptSend = true;
 const fixtureState = () => ({ bound: true, port: 43110, workspace: 'fixture-workspace', workspaceId: 'fixture', serverId: 'fixture-server',
   bindingId: 'fixture-binding', provider: fixtureProvider, conversationId: location.pathname, path: location.pathname,
   profile: 'strict', autoPolicy: fixturePolicy, policyRevision: fixturePolicyRevision });

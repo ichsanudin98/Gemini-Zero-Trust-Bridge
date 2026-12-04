@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { workspace, hash, diff } from './lib/workspace.mjs';
-import { commands, PROFILES } from './lib/commands.mjs';
+import { commands, PROFILES, TOOLCHAINS, PROFILE_CHAINS, allowedCommands } from './lib/commands.mjs';
 
 const TOOLS = new Set(['list_files', 'read_file', 'search_text', 'patch_file', 'write_file', 'run_command']);
 const EDITS = new Set(['patch_file', 'write_file']);
@@ -41,11 +41,11 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
   const tokenBuf = Buffer.from(`Bearer ${token}`);
   const origins = new Set(extensionIds.map(id => `chrome-extension://${id}`));
   const cli = commands(ws, dockerImage, { timeout: commandTimeout });
-  let profile = 'strict', allowGitWrite = false, timestamps = [], tail = Promise.resolve();
+  let profile = 'strict', toolchains = [], allowGitWrite = false, timestamps = [], tail = Promise.resolve();
   // Never evict execution IDs: at capacity fail closed until server restart.
   const requests = new Map(), previews = new Map();
   const status = () => ({ ok: true, protocolVersion: 2, workspace: path.basename(ws.root), workspaceId: ws.id, serverId,
-    profile, allowGitWrite, allowedCommands: PROFILES[profile], dockerMode: Boolean(dockerImage) });
+    profile, toolchains: [...toolchains], allowGitWrite, allowedCommands: allowedCommands({ toolchains }), dockerMode: Boolean(dockerImage) });
   const audit = (event, detail) => log(`[${new Date().toISOString()}] ${event} ${JSON.stringify(detail)}`);
   function validateCall(body) {
     if (!TOOLS.has(body.tool) || !object(body.args)) throw new Error('Tool atau args tidak valid.');
@@ -132,7 +132,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
           }
           case 'run_command': {
             if (typeof args.command !== 'string') throw new Error('command wajib diisi.');
-            const result = await cli.execute(args.command, args.args || [], { profile, allowGitWrite });
+            const result = await cli.execute(args.command, args.args || [], { profile, toolchains, allowGitWrite });
             extra.exitCode = result.code;
             output = `Exit code: ${result.code}\n${result.output || '(tanpa output)'}`;
             if (result.code !== 0) return { ok: false, error: clip(output), ...extra };
@@ -177,8 +177,14 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
       if (req.url === '/health') return send(res, 200, status());
       if (req.url === '/config') {
         if ((body.profile !== undefined && (typeof body.profile !== 'string' || !Object.hasOwn(PROFILES, body.profile))) || (body.allowGitWrite !== undefined && typeof body.allowGitWrite !== 'boolean')) return send(res, 400, { ok: false, error: 'Konfigurasi tidak valid.' });
-        profile = body.profile ?? profile; allowGitWrite = body.allowGitWrite ?? allowGitWrite;
-        audit('CONFIG', { profile, allowGitWrite });
+        if (body.toolchains !== undefined && (!Array.isArray(body.toolchains) || body.toolchains.length > 4
+          || body.toolchains.some(name => typeof name !== 'string' || !Object.hasOwn(TOOLCHAINS, name)) || body.profile !== undefined)) return send(res, 400, { ok: false, error: 'Toolchain tidak valid. Pilih Node.js, Python, Go, atau Gradle.' });
+        if (body.toolchains !== undefined) {
+          toolchains = [...new Set(body.toolchains)];
+          profile = Object.keys(PROFILE_CHAINS).find(key => JSON.stringify(PROFILE_CHAINS[key]) === JSON.stringify(toolchains)) || 'custom';
+        } else if (body.profile !== undefined) { profile = body.profile; toolchains = [...PROFILE_CHAINS[profile]]; }
+        allowGitWrite = body.allowGitWrite ?? allowGitWrite;
+        audit('CONFIG', { profile, toolchains, allowGitWrite });
         return send(res, 200, status());
       }
       if (req.url === '/preview') return send(res, 200, preview(body));

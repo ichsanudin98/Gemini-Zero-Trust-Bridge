@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Zero Trust Bridge",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Bridge workspace lokal untuk Gemini, ChatGPT, dan Claude: approval, preview diff, multi-workspace dan Auto-Allow per tab.",
   "permissions": [
     "storage",

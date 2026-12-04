@@ -128,6 +128,20 @@
       assert(!w.fixture.view.queue.items.has('fixture_bad_patch'), 'error stuck pending');
       w.fixture.setPreviewError(null);
     });
+    await check(`${provider}: repeated patch failures return feedback then pause without an arbitrary step limit`, async () => {
+      w.fixture.setPolicy({ autoRead: true, autoEdit: true, autoInsert: true, autoSend: true, maxSteps: 0 });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      w.fixture.setPreviewError('oldText ditemukan 0 kali; harus tepat satu.');
+      const sends = w.fixture.sends, executions = w.fixture.executions;
+      for (let i = 0; i < 3; i++) {
+        w.fixture.addAssistant({ id: `repeat_patch_${i}`, tool: 'patch_file', args: { filePath: 'retry.js', oldText: 'missing', newText: 'new', expectedHash: 'hash' } });
+        await new Promise(resolve => setTimeout(resolve, 2700));
+      }
+      assert(w.fixture.sends === sends + 3 && w.fixture.executions === executions, 'errors were not delivered safely');
+      assert(w.fixture.view.auto.paused && w.fixture.view.auto.pauseKind === 'repeated', 'repeated failure guard missing');
+      assert(w.fixture.view.auto.reason.includes('gagal 3 kali'), 'pause reason missing');
+      w.fixture.setPreviewError(null); await w.fixture.actions.pause();
+    });
     await check(`${provider}: unconfirmed send is never dispatched again on resume`, async () => {
       const item = (await w.fixture.view.queue.add({ id: 'uncertain_send', tool: 'read_file', args: { filePath: 'demo.js' } }, w.fixture.state())).item;
       item.source = adapter.responseNodes().at(-1); w.fixture.setAcceptSend(false);

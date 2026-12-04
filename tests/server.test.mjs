@@ -145,3 +145,22 @@ test('listing and search paginate complete rows without dropping matches', async
   assert.equal(listing.page.nextOffset, 2);
   assert.notEqual((await f.execute('list_files', { limit: 2, offset: 2 })).output, listing.output);
 });
+
+test('toolchain capabilities combine, revoke, validate atomically and preserve legacy profiles', async t => {
+  const f = await fixture(t);
+  fs.writeFileSync(path.join(f.root, 'tool.mjs'), 'console.log("node works")');
+  fs.writeFileSync(path.join(f.root, 'tool.py'), 'print("python works")');
+  let result = await f.post('/config', { toolchains: ['node', 'python'] });
+  assert.equal(result.ok, true); assert.deepEqual(result.toolchains, ['node', 'python']);
+  assert.ok(result.allowedCommands.includes('node') && result.allowedCommands.includes('python3'));
+  assert.match((await f.execute('run_command', { command: 'node', args: ['tool.mjs'] })).output, /node works/);
+  assert.match((await f.execute('run_command', { command: 'python3', args: ['tool.py'] })).output, /python works/);
+  for (const toolchains of [['shell'], 'node', ['node', null]]) {
+    assert.equal((await f.post('/config', { toolchains, allowGitWrite: true })).status, 400);
+    assert.equal((await f.post('/health')).allowGitWrite, false, 'invalid config must be atomic');
+  }
+  await f.post('/config', { toolchains: [] });
+  assert.equal((await f.execute('run_command', { command: 'node', args: ['tool.mjs'] })).ok, false);
+  result = await f.post('/config', { profile: 'web' }); assert.deepEqual(result.toolchains, ['node']);
+  assert.equal((await f.post('/config', { profile: 'web', toolchains: ['python'] })).status, 400);
+});

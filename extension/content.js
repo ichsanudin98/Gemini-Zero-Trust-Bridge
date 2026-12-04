@@ -85,7 +85,8 @@
       // A submitted result is a receipt, never a reason to execute the call again.
       item.formatted ||= adapter.userText(submitted.node);
       queue.finish(item); addLog(item, 'SENT');
-      if (auto.pauseKind === 'delivery') { auto.resume(); notice(''); }
+      if (item.stopReason) { auto.pause(item.stopReason, 'repeated'); notice(item.stopReason); item.stopReason = ''; }
+      else if (auto.pauseKind === 'delivery') { auto.resume(); notice(''); }
     }
   }
   async function scan() {
@@ -144,7 +145,7 @@
       if (valid(item)) {
         item.state = 'ERROR'; item.error = err.message; item.result = { ok: false, error: `Preview gagal; file belum diubah. ${err.message} Baca ulang file dan buat call baru dengan oldText unik serta expectedHash terbaru.` };
         item.formatted = ZT.formatResult(item.call, item.result);
-        if (isAuto) auto.steps++;
+        if (isAuto) { auto.steps++; item.stopReason = auto.record(item.call, item.result); if (item.stopReason && !state.autoPolicy.autoInsert) { auto.pause(item.stopReason, 'repeated'); item.stopReason = ''; } }
         notice(err.message);
       }
       return false;
@@ -167,7 +168,8 @@
         auto.pause('Hasil eksekusi belum pasti. Gunakan Check Result.'); notice(res.error); return false;
       }
       item.uncertain = false; item.result = res; item.formatted = ZT.formatResult(item.call, res); item.state = res.ok ? 'READY' : 'ERROR';
-      if (isAuto) auto.steps++;
+      if (isAuto) { auto.steps++; item.stopReason = auto.record(item.call, res); if (item.stopReason && !state.autoPolicy.autoInsert) { auto.pause(item.stopReason, 'repeated'); item.stopReason = ''; } }
+      if (!isAuto && res.ok) auto.record(item.call, res);
       if (!res.ok) notice('Tool gagal. Hasil error siap dikembalikan ke chat.');
       return true;
     } catch (err) {
@@ -201,8 +203,9 @@
       }
       if (!valid(item)) return false;
       if (sent) { queue.finish(item); addLog(item, 'SENT'); }
+      if (item.stopReason) { auto.pause(item.stopReason, 'repeated'); notice(item.stopReason); item.stopReason = ''; }
       render();
-      if (!automatic) notice('Output masuk ke draft. Tekan Kirim untuk melanjutkan.', { transient: true });
+      if (!automatic && auto.pauseKind !== 'repeated') notice('Output masuk ke draft. Tekan Kirim untuk melanjutkan.', { transient: true });
       return true;
     } catch (err) { auto.pause(err.message, 'delivery'); notice(err.message); return false; }
     finally { item.inserting = false; reconcileSent(); render(); }
@@ -252,7 +255,7 @@
     notes: async value => { notes = value; const res = await persist({ saveNotes: true }); if (res?.ok) notice('Catatan disimpan.', { transient: true }); else if (!state.bound) notice('Bind workspace sebelum menyimpan catatan.'); },
     pause: async () => {
       if (auto.paused) auto.resume(); else auto.pause('Dijeda olehmu.', 'manual');
-      if (!auto.paused) { auto.steps = 0; arm(); await ZT.message({ type: 'RESET_AUTO_STEPS', context: context() }); }
+      if (!auto.paused) { auto.reset(); arm(); await ZT.message({ type: 'RESET_AUTO_STEPS', context: context() }); }
       notice(auto.paused ? 'Dijeda. Operasi yang sudah berjalan tetap dapat selesai.' : '', { transient: true }); render(); processAuto();
     },
     off: async () => { auto.pause('Auto-Allow dimatikan.', 'manual'); armed = false; const res = await ZT.message({ type: 'DISABLE_AUTO_EMERGENCY', context: context() }); if (res.ok) await sync(); notice(res.ok ? 'Auto-Allow dimatikan.' : res.error, { transient: res.ok }); },

@@ -22,7 +22,7 @@ The original Gemini integration is the working baseline. ChatGPT and Claude adap
 - Node.js 18+ (tested here with Node.js 24).
 - Chrome or another Chromium browser supporting MV3 and `chrome.storage.session`.
 - Git for Git commands; Bash for the optional manager.
-- Optional Docker with an image containing the commands your selected profile needs.
+- Optional Docker with an image containing the commands your selected toolchains need.
 - Optional `wl-copy`, `xclip`, `xsel`, or `pbcopy` for manager clipboard integration.
 
 No `npm install` is needed to run the bridge or its Node tests.
@@ -48,15 +48,19 @@ Or use the manager:
 The manager finds an available port for each workspace. Direct CLI users must assign a different `--port` to each concurrent server. Multiple browser profiles can be registered with comma-separated extension IDs.
 
 4. Open `gemini.google.com`, `chatgpt.com`, or `claude.ai` and log in normally if needed.
-5. In the popup, enter the server's port and session token, then **Connect & Bind Tab Ini**.
+5. In the popup, enter the server's port and session token, then **Hubungkan**.
 6. Use **Prompt** in the floating widget, paste it into the provider's chat, and send.
-7. Review each tool request. For file edits, click **Preview Diff**, inspect the complete diff, then **Approve Diff & Apply**. After execution, **Masukkan ke chat** and send the draft. The card stays **Di draft** until the result is sent, then moves to Log automatically.
+7. Review each tool request. For file edits, click **Preview Diff**, inspect the complete diff, then **Approve Diff & Apply**. In Manual mode, results enter the draft after approval; send the draft to continue. Use **Masukkan ke chat** if automatic insertion is disabled. The card stays **Di draft** until the result is sent, then moves to Log automatically.
 
-The same workspace can be bound to tabs on different providers. Server operations are serialized, and file hashes detect edits made since another provider read a file. CLI profile and Git Write settings belong to the server and affect every tab using that server.
+The same workspace can be bound to tabs on different providers. Server operations are serialized, and file hashes detect edits made since another provider read a file. Terminal toolchain and Git Write settings belong to the server and affect every tab using that server.
+
+### Upgrade
+
+For 2.1, restart the server, reload the extension and provider tab, then reconnect. This enables combined toolchains and the new Manual defaults. Existing explicit step limits can be changed to **Tanpa batas langkah** in advanced settings.
 
 ### Upgrade from v1
 
-Restart the Node server, reload the unpacked extension, and reload existing provider tabs. The v2 popup requires a v2 server. Reconnect each workspace, bind each tab again, and send a freshly copied Prompt. v1 credentials/policies are not migrated into v2; Auto-Allow starts OFF. Manager config/runtime paths retain their old `gemini-zt-bridge` names so existing defaults continue working.
+Restart the Node server, reload the unpacked extension, and reload existing provider tabs. The v2 popup requires a v2 server. Reconnect each workspace, bind each tab again, and send a freshly copied Prompt. v1 credentials/policies are not migrated into v2; The initial work mode is Manual: tools require approval, results enter the draft, and sending stays manual. Manager config/runtime paths retain their old `gemini-zt-bridge` names so existing defaults continue working.
 
 ## Tools and protocol
 
@@ -78,7 +82,7 @@ The JSON envelope remains `__agent_bridge__: "v1"`; the server transport/identit
 | `search_text` | `query` (at least two characters), `dir`, `limit` (default 20, max 100), `offset` (default 0); skips binary/large files and ignored directories |
 | `patch_file` | `filePath`, unique nonempty `oldText`, `newText`, required `expectedHash` from `read_file` |
 | `write_file` | `filePath`, `content`, required `expectedHash` (current file SHA256, or `"missing"` for a new file); UTF-8 result ≤1 MB |
-| `run_command` | `command`, string-array `args`; allowed by active profile; always manually approved |
+| `run_command` | `command`, string-array `args`; allowed by selected toolchains; always manually approved |
 
 Paged list/search results include `nextOffset` when more results are available (offset up to 1,000; narrow the directory/query beyond that). Read output includes a compact path/range/hash header and raw source lines; request `numbered: true` only when needed.
 
@@ -86,30 +90,40 @@ Edit previews expire after five minutes. A changed file, mismatched payload/cont
 
 Request deduplication lasts for the server process lifetime (up to 5,000 IDs, then fail closed). It is not a durable transaction log across server restarts. Completed/rejected/skipped IDs also persist in extension session history, bounded to 500 per retained conversation.
 
-## Auto-Allow
+## Cara kerja / work modes
 
-Auto-Allow belongs to a **tab binding**, not the entire extension. Switching workspace or reconnecting a new server instance resets it to OFF. Browser shutdown clears it.
+The popup prioritizes the active workspace, mode and actual loop state. **Ganti workspace** selects an existing connection; the connection form closes after success. Command access, custom automation and advanced settings remain available on demand. Port/token inputs retain their values after a connection error; tokens clear after success.
 
-- **Read:** automatically runs `list_files`, `read_file`, and `search_text`.
-- **Edit:** automatically previews and applies file changes without a click on each diff. Required hashes and server path checks still apply.
-- **Auto-Insert:** inserts results, including tool/preview errors, only into an empty, ready editor. Also applies after a manual tool approval.
-- **Auto-Send:** implies Auto-Insert, verifies the exact draft, and clicks Send once. Uncertain send acceptance pauses the loop without retrying the click.
-- **Step limit:** enforced in both content script and background. A trusted manual send, manual approval/insertion, or Resume resets the budget.
-- **Jeda / Lanjutkan:** pauses or resumes this tab, displaying the reason. Resuming delivers completed results before running new tools. A manual delivery can resolve a delivery pause; an explicit manual pause stays paused. Saving Auto-Allow settings explicitly resumes the local loop. **Off:** disables this binding's policy.
+Each tab binding starts in **Manual**. Switching workspace or reconnecting a new server instance restores Manual. Browser shutdown clears session settings.
+
+| Mode | Behavior |
+| --- | --- |
+| **Manual** | Every tool requires approval. Its result enters an empty draft; the user sends it. |
+| **Baca otomatis** | Read/list/search and result sending are automatic. Edits and terminal commands need approval. |
+| **Baca & edit otomatis** | Reads, edits and result sending are automatic. Terminal commands need approval. Hash checks still apply. |
+| **Sesuaikan** | Separately choose automatic reads, edits, draft insertion and sending. |
+
+- New bindings have **no automatic step limit** (`maxSteps: 0`). Advanced settings can impose 3/5/10/20/30 steps; existing explicit limits are retained and shown in the status. Preview and execution with the same ID count as one step in the worker, including failed previews.
+- Three failures of the same tool/target without progress pause the loop after returning the last error. Successful reads do not clear failed-edit history; a successful edit clears it. Lanjutkan or an explicit mode/settings change resets failure tracking. Unknown execution/send acceptance and context changes still stop the flow.
+- **Auto-Insert** requires an empty ready editor and also applies to results/errors after manual approval. **Auto-Send** implies insertion, verifies the full draft and clicks once. An uncertain click is never retried automatically.
+- **Jeda / Lanjutkan** pauses or resumes this tab. Resume delivers completed work first. A manual receipt can resolve a delivery pause; an explicit manual/repeated-failure pause stays paused. **Off** disables all four automatic controls, including draft insertion.
 
 Existing response history is manual-only after mounting, navigation, or rebind. Automatic processing is armed by a trusted manual send, or by the next send in an already active automatic loop. A call must be in the latest new assistant response after a newly observed user turn, the provider must appear idle, and JSON must remain unchanged for at least 1.2 seconds. A provider's undetected streaming state can still defeat a DOM-based heuristic: use manual approval when unsure.
 
 Pause/Off and navigation cannot undo operations that have already been dispatched. They prevent subsequent automatic steps and insertion into a changed context.
 
-## CLI profiles
+## Command access
 
-| Profile | Commands |
+**Akses perintah** replaces the project-profile dropdown. File tools and restricted Git/`ls` reads are available initially. **Izinkan perubahan Git lokal** controls add/commit/rm separately. **Terminal proyek** reveals toolchains that can be combined:
+
+| Toolchain | Commands |
 | --- | --- |
-| `strict` | `git`, workspace-restricted `ls` listing |
-| `web` | strict + `npm`, `npx`, `node` |
-| `mobile` | strict + `./gradlew` |
-| `go` | strict + `go` |
-| `python` | strict + `pytest`, `python3` |
+| Node.js | `npm`, `npx`, `node` |
+| Python | `pytest`, `python3` |
+| Go | `go` |
+| Gradle | `./gradlew` |
+
+All terminal calls still require manual approval. Selecting no toolchains disables project commands. These settings belong to the workspace server and affect all tabs using it. `/config` accepts `toolchains: ["node", "python", "go", "gradle"]` with any subset. Legacy `profile` values (`strict`, `web`, `mobile`, `go`, `python`) are still accepted individually; they cannot be combined with `toolchains` in the same update. Older v2 servers show an upgrade hint before toolchain selection.
 
 `git push` and direct `rm` are rejected. Git writes require the popup toggle. `git add`/`git rm` accept explicit relative files, never `.`, directories, wildcard/pathspec arguments, or sensitive paths. Commit only accepts `git commit -m "message"` and rejects an index containing sensitive paths. Commit/rm require an extra trusted checkbox in the widget. Git log/show are metadata-only; Git diff suppresses external diff/textconv and excludes sensitive tracked paths. Linked Git worktrees and repositories with custom clean/smudge/process filters are rejected by this Git wrapper.
 

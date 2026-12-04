@@ -6,6 +6,10 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const server = http.createServer((req, res) => {
   const pathname = new URL(req.url, 'http://localhost').pathname;
   if (!/^\/(tests|extension)\//.test(pathname)) { res.writeHead(404); return res.end(); }
+  if (pathname === '/tests/fixtures/popup.html') {
+    const html = fs.readFileSync(path.join(root, 'extension/popup.html'), 'utf8').replace('<head>', '<head><base href="/extension/"><script src="/tests/fixtures/popup-mock.js"></script>');
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' }); return res.end(html);
+  }
   const file = path.resolve(root, `.${decodeURIComponent(pathname)}`);
   if (!file.startsWith(root) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); return res.end(); }
   res.writeHead(200, { 'Content-Type': file.endsWith('.html') ? 'text/html' : file.endsWith('.js') ? 'text/javascript' : 'text/plain', 'Cache-Control': 'no-store' });

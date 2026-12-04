@@ -39,11 +39,11 @@ ZT.createWidget = (actions) => {
   const states = { PENDING: 'Menunggu persetujuan', PREVIEWING: 'Menyiapkan diff…', RUNNING: 'Menjalankan…', READY: 'Selesai · hasil siap dikirim', IN_DRAFT: 'Di draft · tekan Kirim di chat', ERROR: 'Perlu diperiksa' };
   function render({ adapter, state, queue, logs, auto, diagnostics, notes }) {
     $('title').textContent = `🛡️ Zero Trust Bridge · ${adapter.name}`;
-    $('workspace').textContent = state.bound ? `${state.workspace} :${state.port} · ${state.profile}${state.dockerMode ? ' · Docker' : ''}` : 'Belum terikat — buka popup ekstensi';
+    $('workspace').textContent = state.bound ? `${state.workspace} :${state.port} · ${state.toolchains?.length ? 'Terminal proyek' : 'File & Git'}${state.dockerMode ? ' · Docker' : ''}` : 'Belum terikat — buka popup ekstensi';
     if (shadow.activeElement !== $('notes')) $('notes').value = notes || '';
     const p = state.autoPolicy || ZT.defaultPolicy(), autoOn = p.autoRead || p.autoEdit || p.autoInsert;
     $('auto').classList.toggle('hidden', !autoOn);
-    $('autoSummary').textContent = `${auto.paused ? '⏸ Dijeda' : '⚡ Auto'}: ${[p.autoRead && 'Read', p.autoEdit && 'Edit', p.autoInsert && 'Insert', p.autoSend && 'Send'].filter(Boolean).join(' + ')} (${auto.steps}/${p.maxSteps})${auto.paused ? ` · ${auto.reason || 'Periksa hasil atau draft.'}` : ''}`;
+    $('autoSummary').textContent = `${auto.paused ? '⏸ Dijeda' : ZT.policyLabel(p)}${p.maxSteps > 0 ? ` · ${auto.steps}/${p.maxSteps}` : ''}${auto.paused ? ` · ${auto.reason || 'Periksa hasil atau draft.'}` : ''}`;
     $('pause').textContent = auto.paused ? 'Lanjutkan' : 'Jeda';
     $('diagPanel').textContent = `Provider: ${diagnostics.provider} | Editor: ${diagnostics.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diagnostics.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diagnostics.responses} | Generating: ${diagnostics.generating ? 'ya' : 'tidak'} | Draft: ${diagnostics.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
     $('pending').textContent = `Aktivitas (${queue.items.size})`; $('logs').textContent = `Log (${logs.length})`;
