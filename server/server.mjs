@@ -13,6 +13,24 @@ const PROVIDERS = new Set(['gemini', 'chatgpt', 'claude']);
 const MAX_BODY = 2 * 1024 * 1024;
 const clip = (text) => text.length <= 14000 ? text : `${text.slice(0, 4200)}\n... [OUTPUT DIPOTONG; persempit query atau baca per baris] ...\n${text.slice(-9800)}`;
 const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
+function pageBounds(args, fallback, maximum) {
+  const limit = args.limit ?? fallback, offset = args.offset ?? 0;
+  if (!Number.isInteger(limit) || limit < 1 || limit > maximum || !Number.isInteger(offset) || offset < 0 || offset > 1000) throw new Error(`limit harus 1-${maximum}, offset 0-1000 (integer). Persempit dir/query untuk hasil lebih jauh.`);
+  return { limit, offset };
+}
+function resultPage(items, bounds, scanLimited) {
+  const { offset, limit } = bounds, selected = [];
+  let length = 0;
+  for (const item of items.slice(offset, offset + limit)) {
+    if (length + item.length + 1 > 12000) break;
+    selected.push(item); length += item.length + 1;
+  }
+  const next = items.length > offset + selected.length ? offset + selected.length : null;
+  const offsetLimited = next !== null && next > 1000;
+  const nextOffset = offsetLimited ? null : next;
+  return { output: selected.join('\n') || '(tidak ada hasil)', page: { offset, limit, nextOffset, scanLimited: scanLimited || offsetLimited },
+    warning: (scanLimited || offsetLimited) && nextOffset === null ? '\n[Batas pemindaian tercapai; persempit dir/query.]' : '' };
+}
 
 export function createBridge({ workspacePath, extensionIds, port = 43110, dockerImage = null, log = console.log, commandTimeout = 30000 } = {}) {
   const ws = workspace(workspacePath);
@@ -67,33 +85,40 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
         switch (body.tool) {
           case 'list_files': {
             const depth = Math.min(Math.max(Math.floor(Number(args.depth)) || 2, 1), 4);
-            output = ws.walk(args.dir || '.', { depth }).map(e => e.relative + (e.directory ? '/' : '')).join('\n') || '(folder kosong)';
+            const bounds = pageBounds(args, 50, 250);
+            const entries = ws.walk(args.dir || '.', { depth, limit: bounds.offset + bounds.limit + 1 });
+            const page = resultPage(entries.map(e => e.relative + (e.directory ? '/' : '')), bounds, entries.scanLimited);
+            output = page.output + page.warning; extra.page = page.page;
             break;
           }
           case 'read_file': {
             const target = ws.resolve(args.filePath), text = ws.read(target, 512 * 1024), lines = text.split(/\r?\n/);
             const start = Math.max(1, Math.floor(Number(args.startLine)) || 1);
             const end = Math.min(lines.length, start + 399, Math.max(start, Math.floor(Number(args.endLine)) || start + 249));
+            if (args.numbered !== undefined && typeof args.numbered !== 'boolean') throw new Error('numbered harus boolean.');
             extra.fileHash = hash(text);
-            output = `[File: ${args.filePath} | SHA256: ${extra.fileHash} | Baris ${start}-${end} dari ${lines.length}]\n`
-              + lines.slice(start - 1, end).map((line, i) => `${start + i}: ${line}`).join('\n')
-              + (end < lines.length ? `\n[Berikutnya: startLine ${end + 1}]` : '');
+            output = `[${args.filePath}:${start}-${end}/${lines.length} SHA256:${extra.fileHash}]\n`
+              + lines.slice(start - 1, end).map((line, i) => args.numbered ? `${start + i}: ${line}` : line).join('\n')
+              + (end < lines.length ? `\n[next startLine=${end + 1}]` : '');
             break;
           }
           case 'search_text': {
             if (typeof args.query !== 'string' || args.query.length < 2) throw new Error('Query minimal dua karakter.');
+            const bounds = pageBounds(args, 20, 100), targetCount = bounds.offset + bounds.limit + 1;
             const results = [], query = args.query.toLowerCase();
-            for (const entry of ws.walk(args.dir || '.', { depth: 30, limit: 10000 })) {
+            const entries = ws.walk(args.dir || '.', { depth: 30, limit: 10000 });
+            for (const entry of entries) {
               if (entry.directory) continue;
               let text;
               try { text = ws.read(entry.full, 256 * 1024); } catch { continue; }
               for (const [i, line] of text.split(/\r?\n/).entries()) {
-                if (line.toLowerCase().includes(query)) results.push(`${entry.relative}:${i + 1}: ${line.trim().slice(0, 220)}`);
-                if (results.length >= 100) break;
+                if (line.toLowerCase().includes(query)) results.push(`${entry.relative}:${i + 1}: ${line.trim().slice(0, 220)}${line.trim().length > 220 ? '…' : ''}`);
+                if (results.length >= targetCount) break;
               }
-              if (results.length >= 100) break;
+              if (results.length >= targetCount) break;
             }
-            output = results.join('\n') || '(tidak ada kecocokan)';
+            const page = resultPage(results, bounds, entries.scanLimited || entries.length === 10000);
+            output = page.output + page.warning; extra.page = page.page;
             break;
           }
           case 'patch_file': case 'write_file': {

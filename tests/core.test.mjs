@@ -39,5 +39,28 @@ test('provider identity is exact origin and handoff is portable', () => {
   assert.equal(z.providerFor('https://claude.ai/chat/test').id, 'claude');
   assert.equal(z.providerFor('https://chatgpt.com.evil.test'), null);
   const handoff = z.handoff({ provider: 'Gemini', workspace: 'demo', notes: 'Tujuan: fix tests', logs: [], turns: [{ role: 'USER', text: 'continue' }] });
-  assert.match(handoff, /Gemini \/ ChatGPT \/ Claude/); assert.match(handoff, /Tujuan: fix tests/); assert.match(handoff, /\.ai-handoff\.md/);
+  assert.match(handoff, /Gemini → workspace demo/); assert.match(handoff, /Tujuan: fix tests/); assert.match(handoff, /\.ai-handoff\.md/);
+});
+
+test('delivery receipts accept legacy and compact headers, exclude quoted examples', () => {
+  const z = core();
+  assert.equal(z.resultReceipt('[TOOL_RESULT id="write-1" tool="write_file" status="OK"]\n```text\ndone\n```').id, 'write-1');
+  assert.equal(z.resultReceipt('[TOOL_RESULT id="read_1" status="OK" nextOffset="50"]\nbody').id, 'read_1');
+  assert.equal(z.resultReceipt('Please use this example:\n[TOOL_RESULT id="one" status="OK"]'), null);
+  assert.equal(z.resultReceipt('[TOOL_RESULT id="bad id" status="OK"]'), null);
+});
+test('compact payload preserves code and handoff excludes repeated tool content', () => {
+  const z = core(), body = 'const x = 1;\n```md\n## title\n```';
+  assert.equal(z.formatResult({ id: 'r' }, { ok: true, output: body }).split('\n').slice(1).join('\n'), body);
+  const handoff = z.handoff({ provider: 'Gemini', workspace: 'demo', notes: 'N'.repeat(4000),
+    logs: [{ call: { tool: 'write_file', args: { filePath: 'a', content: 'SECRET_DUPLICATED_CONTENT' } }, status: 'SENT' }],
+    turns: [{ role: 'USER', text: '[TOOL_RESULT id="r" status="OK"]\nSECRET_DUPLICATED_CONTENT' },
+      { role: 'USER', text: 'Continue the requested task ' + 'x'.repeat(10000) }] });
+  assert.ok(handoff.length <= 6200); assert.doesNotMatch(handoff, /SECRET_DUPLICATED_CONTENT/);
+  assert.match(handoff, /write_file: a/); assert.match(handoff, /dipotong/);
+});
+test('automation records a reason and explicit resume clears it', () => {
+  const a = new (core().Automation)();
+  a.pause('Draft belum kosong.', 'delivery'); assert.equal(a.paused, true); assert.equal(a.pauseKind, 'delivery');
+  a.resume(); assert.equal(a.reason, ''); assert.equal(a.paused, false);
 });

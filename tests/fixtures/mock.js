@@ -12,15 +12,16 @@ Object.defineProperty(ZT, 'createWidget', { configurable: true, set(factory) {
     return widget;
   } });
 } });
-let fixturePolicy = ZT.defaultPolicy();
+let fixturePolicy = ZT.defaultPolicy(), fixturePolicyRevision = 0, fixturePreviewError = null, fixtureAcceptSend = true;
 const fixtureState = () => ({ bound: true, port: 43110, workspace: 'fixture-workspace', workspaceId: 'fixture', serverId: 'fixture-server',
   bindingId: 'fixture-binding', provider: fixtureProvider, conversationId: location.pathname, path: location.pathname,
-  profile: 'strict', autoPolicy: fixturePolicy });
+  profile: 'strict', autoPolicy: fixturePolicy, policyRevision: fixturePolicyRevision });
 globalThis.chrome = { runtime: {
   onMessage: { addListener: fn => { fixtureHandler = fn; } },
   sendMessage: async msg => {
     if (msg.type === 'GET_TAB_STATE') return { ok: true, state: fixtureState() };
     if (msg.type === 'GET_HISTORY') return { ok: true, history: { seen: [], logs: [], notes: '' } };
+    if (msg.type === 'PREVIEW_TOOL' && fixturePreviewError) return { ok: false, error: fixturePreviewError };
     if (msg.type === 'PREVIEW_TOOL') return { ok: true, approvalId: 'test-preview', baseHash: 'test-hash', newHash: 'new-test-hash', diff: '--- a/demo.js\n+++ b/demo.js\n@@ -1,1 +1,1 @@\n-old\n+new', expiresInSeconds: 300 };
     if (msg.type === 'EXECUTE_TOOL') { fixtureExecutions++; return { ok: true, output: 'fixture output', fileHash: 'test-hash' }; }
     return { ok: true };
@@ -37,12 +38,18 @@ fixtureEditor.addEventListener('paste', event => {
   event.preventDefault();
   const value = event.clipboardData.getData('text/plain');
   if (fixtureEditor.tagName === 'TEXTAREA') fixtureEditor.value += value;
-  else fixtureEditor.textContent += value;
+  else {
+    const full = ZT.adapters[fixtureProvider]().userText(fixtureEditor) + value;
+    fixtureEditor.replaceChildren(...full.split('\n').map(line => {
+      const p = document.createElement('p'); if (line) p.textContent = line; else p.append(document.createElement('br')); return p;
+    }));
+  }
   fixtureEditor.dispatchEvent(new Event('input', { bubbles: true }));
 });
 document.querySelector('[aria-label="Send message"]').addEventListener('click', () => {
   fixtureSends++;
-  fixtureAddUser(fixtureEditor.value || fixtureEditor.textContent || 'fixture user message');
+  if (!fixtureAcceptSend) return;
+  fixtureAddUser(fixtureEditor.value || ZT.adapters[fixtureProvider]().userText(fixtureEditor) || 'fixture user message');
   if (fixtureEditor.tagName === 'TEXTAREA') fixtureEditor.value = '';
   else fixtureEditor.textContent = '';
 });
@@ -50,7 +57,9 @@ globalThis.fixture = {
   get executions() { return fixtureExecutions; }, get sends() { return fixtureSends; }, state: fixtureState,
   get view() { return fixtureView; }, get actions() { return fixtureActions; }, get shadow() { return fixtureShadow; },
   addUser: fixtureAddUser,
-  setPolicy(policy) { fixturePolicy = ZT.normalizePolicy(policy); fixtureHandler({ type: 'BRIDGE_STATE_CHANGED' }); },
+  setAcceptSend(value) { fixtureAcceptSend = value; },
+  setPreviewError(value) { fixturePreviewError = value; },
+  setPolicy(policy) { fixturePolicy = ZT.normalizePolicy(policy); fixturePolicyRevision++; fixtureHandler({ type: 'BRIDGE_STATE_CHANGED' }); },
   addAssistant(call) {
     const node = document.createElement(fixtureProvider === 'gemini' ? 'model-response' : 'div');
     if (fixtureProvider === 'chatgpt') node.setAttribute('data-message-author-role', 'assistant');

@@ -156,6 +156,11 @@ function renderState() {
   autoSendEl.checked = Boolean(autoPolicy.autoSend);
   maxStepsEl.value = String(autoPolicy.maxSteps || 5);
 
+  const loop = currentState.loopStatus;
+  document.getElementById('loopStatus').textContent = boundSession
+    ? loop ? (loop.paused ? `Dijeda: ${loop.reason}` : 'Siap · mengikuti izin di bawah.') : 'Status chat belum tersedia. Muat ulang tab provider.'
+    : '';
+
   // Status bar atas
   if (sessionArr.length === 0) {
     setStatus("Belum ada workspace terhubung. Jalankan ztbridge lalu Connect di bawah.", "#fbbf24");
@@ -260,9 +265,8 @@ async function applyAutoPolicy() {
   });
 
   if (res?.ok) {
-    currentState.autoPolicy = res.autoPolicy;
-    flashBadge(autoBadgeEl, "Aktif ✓");
-    renderState();
+    await refreshAll();
+    flashBadge(autoBadgeEl, "Tersimpan ✓");
   } else {
     renderState();
     flashBadge(autoBadgeEl, "Gagal", true);

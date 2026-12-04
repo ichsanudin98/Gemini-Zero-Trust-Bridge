@@ -55,11 +55,11 @@ export function workspace(root) {
   }
   function walk(input = '.', { depth = 4, limit = 250 } = {}) {
     const results = [];
-    let visited = 0;
+    let visited = 0, scanLimited = false;
     function visit(dir, level) {
       if (level > depth || results.length >= limit) return;
       for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (++visited > 10000) return;
+        if (++visited > 10000) { scanLimited = true; return; }
         if (results.length >= limit) break;
         if (sensitiveName(e.name) || e.isSymbolicLink() || (e.isDirectory() && ignoredDirs.has(e.name))) continue;
         const full = resolve(path.relative(root, path.join(dir, e.name)));
@@ -68,6 +68,7 @@ export function workspace(root) {
       }
     }
     visit(resolve(input), 1);
+    Object.defineProperty(results, 'scanLimited', { value: scanLimited });
     return results;
   }
   function edit(tool, args) {

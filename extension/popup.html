@@ -123,26 +123,28 @@
     </h4>
     <div class="hint">Reset ke OFF saat bind ulang atau browser ditutup. <code>run_command</code> selalu wajib manual.</div>
 
+    <div class="hint" id="loopStatus" role="status"></div>
+
     <label class="toggle-row">
       <input id="autoRead" type="checkbox" />
-      <span><strong>Level 1: Auto-Run Read-Only</strong> (<code>list_files</code>, <code>read_file</code>, <code>search_text</code>)</span>
+      <span><strong>Jalankan baca otomatis</strong> (<code>list_files</code>, <code>read_file</code>, <code>search_text</code>)</span>
     </label>
 
     <label class="toggle-row toggle-warn">
       <input id="autoEdit" type="checkbox" />
-      <span><strong>Level 2: Auto-Run Edit File</strong> (<code>patch_file</code>, <code>write_file</code>)<div class="hint">Menerapkan perubahan tanpa klik tiap diff. Hash file tetap diperiksa.</div></span>
+      <span><strong>Terapkan edit otomatis</strong> (<code>patch_file</code>, <code>write_file</code>)<div class="hint">Menerapkan perubahan tanpa klik tiap diff. Hash file tetap diperiksa.</div></span>
     </label>
 
     <label class="toggle-row">
       <input id="autoInsert" type="checkbox" />
-      <span><strong>Auto-Insert Output ke Chat</strong> (tekan Enter manual)</span>
+      <span><strong>Masukkan hasil ke chat</strong> (kirim manual jika opsi Kirim mati)</span>
     </label>
 
     <label class="toggle-row toggle-danger">
       <input id="autoSend" type="checkbox" />
       <span>
-        <strong>Level 3: Auto-Send Loop Penuh</strong>
-        <div class="hint">Otomatis insert &amp; klik Kirim di provider. Bisa dihentikan kapan saja lewat tombol Pause/Off di widget.</div>
+        <strong>Kirim hasil otomatis</strong>
+        <div class="hint">Otomatis insert &amp; klik Kirim di provider. Bisa dihentikan kapan saja lewat tombol Jeda/Off di widget.</div>
       </span>
     </label>
 

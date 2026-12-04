@@ -50,7 +50,7 @@ The manager finds an available port for each workspace. Direct CLI users must as
 4. Open `gemini.google.com`, `chatgpt.com`, or `claude.ai` and log in normally if needed.
 5. In the popup, enter the server's port and session token, then **Connect & Bind Tab Ini**.
 6. Use **Prompt** in the floating widget, paste it into the provider's chat, and send.
-7. Review each tool request. For file edits, click **Preview Diff**, inspect the complete diff, then **Approve Diff & Apply**. After execution, **Insert Output** and send the draft.
+7. Review each tool request. For file edits, click **Preview Diff**, inspect the complete diff, then **Approve Diff & Apply**. After execution, **Masukkan ke chat** and send the draft. The card stays **Di draft** until the result is sent, then moves to Log automatically.
 
 The same workspace can be bound to tabs on different providers. Server operations are serialized, and file hashes detect edits made since another provider read a file. CLI profile and Git Write settings belong to the server and affect every tab using that server.
 
@@ -73,12 +73,14 @@ The JSON envelope remains `__agent_bridge__: "v1"`; the server transport/identit
 
 | Tool | Arguments and limits |
 | --- | --- |
-| `list_files` | `dir`, `depth` 1–4; up to 250 entries |
-| `read_file` | `filePath`, optional `startLine`/`endLine`; default 250, maximum 400 lines; file ≤512 KB; returns full-file SHA256 |
-| `search_text` | `query` (at least two characters), `dir`; up to 100 matches; skips binary/large files and ignored directories |
+| `list_files` | `dir`, `depth` 1–4, `limit` (default 50, max 250), `offset` (default 0) |
+| `read_file` | `filePath`, optional `startLine`/`endLine`, `numbered` (default false); default 250, maximum 400 lines; file ≤512 KB; returns full-file SHA256 |
+| `search_text` | `query` (at least two characters), `dir`, `limit` (default 20, max 100), `offset` (default 0); skips binary/large files and ignored directories |
 | `patch_file` | `filePath`, unique nonempty `oldText`, `newText`, required `expectedHash` from `read_file` |
 | `write_file` | `filePath`, `content`, required `expectedHash` (current file SHA256, or `"missing"` for a new file); UTF-8 result ≤1 MB |
 | `run_command` | `command`, string-array `args`; allowed by active profile; always manually approved |
+
+Paged list/search results include `nextOffset` when more results are available (offset up to 1,000; narrow the directory/query beyond that). Read output includes a compact path/range/hash header and raw source lines; request `numbered: true` only when needed.
 
 Edit previews expire after five minutes. A changed file, mismatched payload/context, or missing preview is rejected. After a definitive tool failure, read/inspect again and issue a **new call ID**. For a timeout with uncertain execution status, use **Check Result**: it reuses the original ID and retrieves the server's cached/in-flight result rather than repeating the action.
 
@@ -90,10 +92,10 @@ Auto-Allow belongs to a **tab binding**, not the entire extension. Switching wor
 
 - **Read:** automatically runs `list_files`, `read_file`, and `search_text`.
 - **Edit:** automatically previews and applies file changes without a click on each diff. Required hashes and server path checks still apply.
-- **Auto-Insert:** inserts results only into an empty, ready editor.
+- **Auto-Insert:** inserts results, including tool/preview errors, only into an empty, ready editor. Also applies after a manual tool approval.
 - **Auto-Send:** implies Auto-Insert, verifies the exact draft, and clicks Send once. Uncertain send acceptance pauses the loop without retrying the click.
 - **Step limit:** enforced in both content script and background. A trusted manual send, manual approval/insertion, or Resume resets the budget.
-- **Pause:** stops subsequent automatic actions on this tab. **Off:** disables this binding's policy.
+- **Jeda / Lanjutkan:** pauses or resumes this tab, displaying the reason. Resuming delivers completed results before running new tools. A manual delivery can resolve a delivery pause; an explicit manual pause stays paused. Saving Auto-Allow settings explicitly resumes the local loop. **Off:** disables this binding's policy.
 
 Existing response history is manual-only after mounting, navigation, or rebind. Automatic processing is armed by a trusted manual send, or by the next send in an already active automatic loop. A call must be in the latest new assistant response after a newly observed user turn, the provider must appear idle, and JSON must remain unchanged for at least 1.2 seconds. A provider's undetected streaming state can still defeat a DOM-based heuristic: use manual approval when unsure.
 
@@ -121,9 +123,9 @@ The image must already be available and contain the necessary commands. Containe
 
 ## Handoff and diagnostics
 
-Use **Catatan handoff** to record goal, progress, validation, and next steps, then **Handoff** to copy the common protocol plus notes, recent tools, and recent conversation excerpts. Bind the same workspace on the destination provider, paste the handoff, and send. The model is instructed to verify `.ai-handoff.md`/`PROGRESS.md` and Git state; the widget does not read those files itself.
+Under **Lainnya**, use **Catatan handoff** to record goal, progress, validation, and next steps, then **Handoff** to copy the common protocol plus notes, recent tools, and recent conversation excerpts. Bind the same workspace on the destination provider, paste the handoff, and send. The model is instructed to verify `.ai-handoff.md`/`PROGRESS.md` and Git state; the widget does not read those files itself.
 
-**Diagnostik** reports the detected editor, send control, assistant responses, draft, and generation state. Missing/changed provider selectors should degrade to manual Copy / `.txt`, not repeated send attempts. Logs support Copy, `.txt`, and Re-Insert. Output insertion is limited to 16,000 characters; server output is bounded to roughly 14,000 characters.
+**Lainnya → Diagnostik** reports the detected editor, send control, assistant responses, draft, and generation state. Missing/changed provider selectors should degrade to manual Copy / `.txt`, not repeated send attempts. Handoff is bounded to 6,200 characters and carries notes, tool targets/statuses, and recent meaningful turns without repeating tool payloads or results. Logs support Copy, `.txt`, and Re-Insert. Output insertion is limited to 16,000 characters; server output is bounded to roughly 14,000 characters.
 
 ## Manager commands
 

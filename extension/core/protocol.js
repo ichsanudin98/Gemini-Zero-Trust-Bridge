@@ -13,23 +13,33 @@ ZT.parseCall = (text) => {
 };
 ZT.fingerprint = async (call) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([call.tool, call.args]))))]
   .map(byte => byte.toString(16).padStart(2, '0')).join('');
-ZT.formatResult = (call, result) => `[TOOL_RESULT id="${call.id}" tool="${call.tool}" status="${result.ok ? 'OK' : 'ERROR'}"]\n\`\`\`text\n${result.ok ? result.output : result.error}\n\`\`\``;
-ZT.prompt = `Kamu terhubung ke workspace lokal melalui Zero Trust Bridge (Gemini / ChatGPT / Claude).
-Keluarkan SATU blok JSON valid di code block markdown. Tunggu TOOL_RESULT sebelum langkah berikutnya.
-Format: { "__agent_bridge__": "v1", "id": "ID_UNIK_SETIAP_CALL", "tool": "read_file", "args": { "filePath": "README.md" } }
-Tool:
-- list_files: { "dir": ".", "depth": 2 } (maksimum depth 4)
-- read_file: { "filePath": "README.md", "startLine": 1, "endLine": 250 }
-- search_text: { "query": "TODO", "dir": "." }
-- patch_file: { "filePath": "src/app.js", "oldText": "teks unik", "newText": "pengganti", "expectedHash": "SHA256_DARI_READ_FILE" }
-- write_file: { "filePath": "src/new.js", "content": "...", "expectedHash": "missing" }
-- run_command: { "command": "git", "args": ["status", "--short"] }
-Aturan:
-1. Baca panduan root proyek (AGENTS.md, RULES.md, WORKFLOW.md, PLAN.md, PROGRESS.md atau .ai-handoff.md) jika ada.
-2. Gunakan ID baru untuk setiap tool call, termasuk retry. Jangan menyalin ulang call lama.
-3. Baca file sebelum edit dan sertakan expectedHash dari hasil read_file. Gunakan patch_file untuk file yang ada.
-4. Edit memakai preview diff dan pemeriksaan hash. Jika konflik, baca ulang dan buat call dengan ID baru.
-5. CLI selalu memerlukan persetujuan manual. git push dan raw rm diblokir. git add/rm hanya file eksplisit (tanpa . atau glob). Git Write diaktifkan lewat popup.
-6. Ringkas rencana sebelum tool call. Perbarui .ai-handoff.md saat milestone penting: tujuan, selesai, file berubah, validasi, langkah berikutnya.
-7. read_file default 250 baris. Lanjutkan dengan startLine jika perlu.
-Konfirmasi dengan: Siap, sebutkan tugas pertama.`;
+// Only a result at the beginning of a user message is a delivery receipt.
+// Accept both the original (tool=) and compact result envelopes.
+ZT.resultReceipt = text => {
+  const header = String(text).trim().split(/\r?\n/, 1)[0];
+  const match = /^\[TOOL_RESULT id="([\w.-]{1,120})"(?: tool="([a-z_]+)")? status="(OK|ERROR)"(?: nextOffset="\d+")?\]$/.exec(header);
+  return match ? { id: match[1], tool: match[2], status: match[3] } : null;
+};
+ZT.formatResult = (call, result) => {
+  const next = result.page?.nextOffset;
+  const continuation = Number.isInteger(next) ? ` nextOffset="${next}"` : '';
+  const output = result.ok ? result.output : result.error;
+  // The call ID already identifies the tool. Preserve the body verbatim, including code fences.
+  const body = result.ok && result.exitCode === 0 ? output.replace(/^Exit code: 0\n/, '') : output;
+  return `[TOOL_RESULT id="${call.id}" status="${result.ok ? 'OK' : 'ERROR'}"${continuation}]\n${body}`;
+};
+ZT.prompt = `Zero Trust Bridge: akses workspace lokal lewat tool.
+Keluarkan satu code block JSON, tunggu TOOL_RESULT:
+{"__agent_bridge__":"v1","id":"ID_UNIK","tool":"read_file","args":{"filePath":"README.md"}}
+Args per tool:
+list_files: dir?,depth? (1-4),limit? (50),offset?
+read_file: filePath,startLine?,endLine? (default 250 baris),numbered? (false)
+search_text: query,dir?,limit? (20),offset?
+patch_file: filePath,oldText (unik),newText,expectedHash
+write_file: filePath,content,expectedHash
+run_command: command,args (array string)
+Gunakan ID baru per call; untuk status eksekusi yang belum pasti gunakan Check Result, jangan ulang mutasi.
+Baca panduan proyek dan .ai-handoff.md jika ada. Cari/baca bagian relevan; lanjutkan hasil berhalaman dengan nextOffset atau startLine. Jangan ulang isi tool dalam balasan.
+Sebelum edit baca file; expectedHash=SHA256 hasil baca, atau "missing" untuk file baru. Patch file yang ada. Konflik: baca ulang, ID baru.
+CLI manual; git push/rm OS ditolak. Git add/rm hanya file eksplisit; commit/rm perlu konfirmasi.
+Jawab ringkas sesuai tugas. Simpan progres penting di .ai-handoff.md. Jika sudah ada tugas, langsung lanjut; jika belum, tanyakan singkat.`;

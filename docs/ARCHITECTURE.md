@@ -40,11 +40,17 @@ Navigation is monitored every 500 ms. Execution and insertion also check synchro
 ```text
 PENDING -> PREVIEWING -> PENDING (approved diff available) -> RUNNING
 PENDING (read/exec) -------------------------------------> RUNNING
-RUNNING -> READY / ERROR -> INSERTED / SENT / REJECTED / SKIPPED log
+RUNNING -> READY / ERROR -> IN_DRAFT -> SENT log
+PREVIEWING -> ERROR result (file unchanged) -> IN_DRAFT -> SENT log
+Any inactive card -> SKIPPED log
 RUNNING -> uncertain ERROR -> Check Result (same request ID)
 ```
 
 The scanner only parses assistant code blocks, waits for idle plus stable text, and deduplicates IDs using SHA256 payload fingerprints. Initial history cannot auto-run. Automatic eligibility requires a newly observed latest assistant response after a trusted send, with local Pause and a worker-enforced budget. The worker rejects automatic CLI requests even if an adapter is mistaken.
+
+A result inserted into the editor remains tracked as `IN_DRAFT`. A user-message result header after the originating assistant response reconciles manual sends, including legacy envelopes. Multiple known results in one submitted draft are matched by full payload. Existing submitted receipts are reconciled before automatic execution. Completed results and errors are delivered before new calls; recovery never reruns a completed tool. Preview validation failures become error results so the model can read again and issue a corrected call. Uncertain execution retains Check Result semantics.
+
+A policy revision marks explicit popup changes and resumes the local loop without changing its binding identity. The popup reads the content controller's pause reason, rather than equating enabled permissions with a running loop.
 
 Preview approvals bind full tool arguments and context to the exact original file SHA256 and proposed contents, expire in five minutes, and are single-use. `expectedHash` is mandatory (`missing` for creation). At apply time, the server rechecks jail and file version, then uses a temporary file and same-directory rename. These checks protect against normal concurrent editing, not a hostile local OS user racing filesystem syscalls.
 

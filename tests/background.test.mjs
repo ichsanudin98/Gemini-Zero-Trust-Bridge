@@ -41,6 +41,8 @@ test('binding and navigation invalidate old calls and reset Auto-Allow', async (
   const h = harness(); await h.connect(1);
   const context = await h.state(1), call = { id: 'one', tool: 'list_files', args: {} };
   await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: context.bindingId, autoPolicy: { autoRead: true } });
+  assert.notEqual((await h.state(1)).policyRevision, context.policyRevision);
+  assert.equal((await h.state(1)).bindingId, context.bindingId, 'policy change preserves context');
   await h.send({ type: 'BIND_TAB', tabId: 1, port: 43110 });
   assert.equal((await h.send({ type: 'EXECUTE_TOOL', context, call }, h.sender(1))).ok, false);
   const next = await h.state(1); assert.equal(next.autoPolicy.autoRead, false);

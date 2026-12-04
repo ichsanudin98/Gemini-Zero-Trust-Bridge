@@ -1,6 +1,6 @@
 # Testing and provider acceptance
 
-Verification snapshot (2026-12-04): Node.js 24.22.1; syntax/manifest/Bash checks passed; 17 Node tests passed with `ZT_TEST_DOCKER=1`; 39 browser fixture checks passed. Docker used the already installed `golang:alpine` image. Authenticated ChatGPT/Claude production sessions were not available, so their live acceptance checklist remains a separate verification step.
+Verification snapshot (2026-12-04): Node.js 24.22.1; syntax/manifest/Bash checks passed; 21 Node tests passed with `ZT_TEST_DOCKER=1`; 57 browser fixture checks passed. Docker used the already installed `golang:alpine` image. Authenticated ChatGPT/Claude production sessions were not available, so their live acceptance checklist remains a separate verification step.
 
 ## Automated checks
 
@@ -17,7 +17,7 @@ The Node suite uses temporary workspaces, dummy secrets, an ephemeral-port bridg
 node tests/serve-fixtures.mjs
 ```
 
-Open [the local test runner](http://127.0.0.1:43199/tests/browser-tests.html). It runs 39 checks against three representative DOM fixtures, including insertion and send acceptance. Fixtures mock the bridge: no real filesystem operations, credentials, provider messages or external requests. They exercise real provider adapter/core/widget source files. A test-only mock retains widget/controller handles to exercise internal actions and separately verify that synthetic approval clicks are rejected; those handles are never loaded by the extension manifest. The fixture server only serves `tests/` and `extension/` on localhost.
+Open [the local test runner](http://127.0.0.1:43199/tests/browser-tests.html). It runs 57 checks against three representative DOM fixtures, including paragraph-based rich editors, multi-line/blank-line preservation, manual and combined result receipts, ready-result recovery without replay, failed-patch feedback, explicit policy resume, persistent manual pause, and uncertain-send non-retry. Fixtures mock the bridge: no real filesystem operations, credentials, provider messages or external requests. They exercise real provider adapter/core/widget source files. A test-only mock retains widget/controller handles to exercise internal actions and separately verify that synthetic approval clicks are rejected; those handles are never loaded by the extension manifest. The fixture server only serves `tests/` and `extension/` on localhost.
 
 Standalone pages are useful for trusted-click UI checks:
 
@@ -38,7 +38,7 @@ Use a disposable repository with dummy `.env`, ordinary UTF-8 files, a symlink t
 5. Reject/Skip a request, reload the page, and confirm the same ID does not execute again. A reused ID with different args should pause automation/report conflict.
 6. Enable Auto-Read for one binding. Make a trusted manual send and verify only the next new latest assistant response runs. Existing history must remain manual. Check step limit, Pause, Resume, and Off. Confirm another tab stays OFF.
 7. Enable Auto-Insert/Send only in the disposable chat. Check empty-editor insertion, full-text preservation, single accepted send, and a pause when editor/send readiness is missing. Pre-existing drafts must prevent automatic insertion/submission.
-8. Enable Auto-Edit deliberately. Use an expected hash; verify a changed file is rejected and error pauses the loop. `run_command` must always stay manual.
+8. Enable Auto-Edit deliberately. Use an expected hash; verify a changed file is rejected and its error is returned according to Auto-Insert/Send permissions; the model must read again before creating a corrected call. `run_command` must always stay manual.
 9. Bind a different workspace while a card is pending; old cards must be discarded. Navigate to another chat while a command runs; its output must not enter the new chat. Returning to an earlier conversation must load its scoped log.
 10. Run strict Git status/diff/log/show; try `.env`, path traversal, symlink escape, `git add .`, `git push`, raw `rm`, and dangerous flags. Enable Git Write and stage explicit safe files; commit/rm require the checkbox. A pre-staged sensitive path must block commit.
 11. Run an approved slow/failing project script under a build profile; popup health remains responsive and nonzero exit status is an error. Check a timeout using the same request ID rather than creating a new mutation.
@@ -54,3 +54,11 @@ ZT_TEST_DOCKER=1 node --test tests/docker.test.mjs
 ```
 
 For the manager, use an isolated config and a disposable workspace; start two sessions, inspect each port, restart with its Docker selection unchanged, then stop/kill tracked sessions. Verify an unrelated `server.mjs` process is not targeted. The manager must exit on stdin EOF and remove managed runtime files on stop.
+
+## Compact payload check
+
+Compared with commit `59bad14`, the shared prompt decreased from 1,651 to 1,179 characters (29%). A representative handoff with a long write argument and repeated tool result decreased from 3,091 to 1,436 characters (54%). These are character counts, not tokenizer measurements. Result bodies remain verbatim; list/search now page complete rows rather than relying on output clipping.
+
+## Pending/delivery regression
+
+Reproduce the reported bugs by inserting a completed tool result into a paragraph-based editor, sending it manually, or returning `oldText ditemukan 0 kali` from patch preview. The fixtures assert that manual delivery moves to SENT, that failed preview sends an ERROR result under Auto-Insert/Send without executing, and that resume never repeats completed mutations or uncertain send clicks. Live authenticated provider acceptance is still required after reloading the extension and tab.

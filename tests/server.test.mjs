@@ -59,7 +59,8 @@ test('file tools jail paths, symlinks, hardlinks, secrets and return a file vers
   fs.linkSync(path.join(f.temp, 'outside', 'marker.txt'), path.join(f.root, 'hardlink'));
   assert.equal((await f.execute('read_file', { filePath: 'hardlink' })).ok, false);
   const read = await f.execute('read_file', { filePath: 'sample.txt', startLine: 2, endLine: 2 });
-  assert.equal(read.fileHash, hash('alpha\nbeta\n')); assert.match(read.output, /2: beta/);
+  assert.equal(read.fileHash, hash('alpha\nbeta\n')); assert.match(read.output, /\]\nbeta\n\[next startLine=3\]$/);
+  assert.match((await f.execute('read_file', { filePath: 'sample.txt', startLine: 2, endLine: 2, numbered: true })).output, /2: beta/);
   const search = await f.execute('search_text', { query: 'DUMMY' }); assert.doesNotMatch(search.output, /\.env/);
   const listing = await f.execute('list_files', { depth: 4 }); assert.doesNotMatch(listing.output, /escape|dangling|hardlink.*outside|\.env/);
 });
@@ -127,4 +128,20 @@ test('async commands leave health responsive, have exit status and do not inheri
   assert.equal((await f.execute('run_command', { command: 'node', args: ['fail.mjs'] })).exitCode, 7);
   assert.equal((await f.execute('run_command', { command: 'node', args: ['-e', '1'] })).ok, false);
   await assert.rejects(run(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { cwd: f.root, timeout: 50 }), /timeout/);
+});
+
+test('listing and search paginate complete rows without dropping matches', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 7; i++) fs.writeFileSync(path.join(f.root, `page-${i}.txt`), 'needle\nneedle\n');
+  const all = [];
+  let offset = 0;
+  do {
+    const page = await f.execute('search_text', { query: 'needle', limit: 3, offset });
+    assert.equal(page.ok, true); all.push(...page.output.split('\n').filter(line => line.includes(': needle')));
+    offset = page.page.nextOffset;
+  } while (offset !== null);
+  assert.equal(all.length, 14); assert.equal(new Set(all).size, 14);
+  const listing = await f.execute('list_files', { limit: 2 });
+  assert.equal(listing.page.nextOffset, 2);
+  assert.notEqual((await f.execute('list_files', { limit: 2, offset: 2 })).output, listing.output);
 });

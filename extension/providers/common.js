@@ -1,7 +1,22 @@
 ZT.createAdapter = (config, doc = document, loc = location) => {
   const visible = (el) => Boolean(el && el.getBoundingClientRect().width && el.getBoundingClientRect().height && !el.closest('[hidden], [aria-hidden="true"]'));
   const first = (selectors) => selectors.flatMap(s => [...doc.querySelectorAll(s)]).find(visible) || null;
-  const text = (el) => 'value' in el ? el.value : el.innerText || el.textContent || '';
+  // Quill/ProseMirror represent pasted newlines as paragraphs. innerText can
+  // introduce extra paragraph spacing, while textContent drops the newlines.
+  const text = (el) => {
+    if ('value' in el) return el.value;
+    const read = node => {
+      if (node.nodeType === 3) return node.nodeValue;
+      if (node.nodeName === 'BR') return '\n';
+      const children = [...node.childNodes];
+      return children.map((child, i) => {
+        const value = read(child);
+        const block = /^(P|DIV|LI|PRE)$/.test(child.nodeName);
+        return value + (block && i < children.length - 1 && !value.endsWith('\n') ? '\n' : '');
+      }).join('');
+    };
+    return read(el).replace(/\r\n/g, '\n');
+  };
   const editor = () => first(config.editors);
   const sendButton = () => first(config.send)?.closest('button') || first(config.send);
   const busy = () => Boolean(first(config.stop) || doc.querySelector(config.streaming));
@@ -52,10 +67,10 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
         // A dispatched click is never retried. Observe acceptance instead.
         for (let j = 0; j < 15; j++) {
           await new Promise(r => setTimeout(r, 200));
-          if (cancelled()) return { ok: false, error: 'Konteks berubah setelah klik Kirim. Periksa percakapan.' };
+          if (cancelled()) return { ok: false, dispatched: true, error: 'Konteks berubah setelah klik Kirim. Periksa percakapan.' };
           if (busy() || !(text(editor() || el).trim())) return { ok: true };
         }
-        return { ok: false, error: 'Klik Kirim sudah dikirim tetapi penerimaan belum terkonfirmasi. Periksa chat; jangan kirim ulang otomatis.' };
+        return { ok: false, dispatched: true, error: 'Klik Kirim sudah dikirim tetapi penerimaan belum terkonfirmasi. Periksa chat; jangan kirim ulang otomatis.' };
       }
       await new Promise(r => setTimeout(r, 150));
     }
@@ -66,6 +81,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     capabilities: { scan: true, insert: true, autoSend: true, handoff: true },
     conversationPath: () => loc.pathname,
     editor, isEditor, isGenerating: busy, responseNodes, userNodes,
+    userText: node => text(node.querySelector('.query-text') || node).trim(),
     afterNewUser: (response, oldUsers) => {
       const latest = userNodes().at(-1);
       return Boolean(latest && !oldUsers.has(latest) && (latest.compareDocumentPosition(response) & 4));

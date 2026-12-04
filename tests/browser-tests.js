@@ -22,7 +22,7 @@
       assert(adapter.isGenerating(), 'stop control should signal busy'); stop.remove(); assert(!adapter.isGenerating(), 'should return idle');
     });
     await check(`${provider}: editor insertion preserves full multi-line text`, async () => {
-      const text = 'fixture line one\nfixture line two';
+      const text = 'fixture line one\n\n  fixture line two';
       assert((await adapter.insert(text, { requireEmpty: true })).ok, 'insert failed');
       assert(!(await adapter.insert('must not overwrite', { requireEmpty: true })).ok, 'must preserve existing draft');
     });
@@ -30,7 +30,7 @@
       const before = w.fixture.sends;
       assert(!(await adapter.send('wrong draft')).ok, 'changed draft should block');
       assert(w.fixture.sends === before, 'wrong draft clicked');
-      assert((await adapter.send('fixture line one\nfixture line two')).ok, 'send acceptance not detected');
+      assert((await adapter.send('fixture line one\n\n  fixture line two')).ok, 'send acceptance not detected');
       assert(w.fixture.sends === before + 1, 'must click once');
     });
     await check(`${provider}: cancelled auto-send dispatches no click`, async () => {
@@ -53,10 +53,25 @@
     await check(`${provider}: controller executes, inserts full result and retains log`, async () => {
       const item = w.fixture.view.queue.items.get('fixture_read');
       await w.fixture.actions.run(item); assert(item.state === 'READY', 'result not ready');
-      await w.fixture.actions.insert(item); assert(!w.fixture.view.queue.items.has('fixture_read'), 'queue not completed');
-      assert(w.fixture.view.logs[0].status === 'INSERTED', 'missing insert log');
+      await w.fixture.actions.insert(item); assert(item.state === 'IN_DRAFT', 'draft must remain tracked until sent');
       assert((adapter.editor().value || adapter.editor().textContent).includes('fixture output'), 'missing result draft');
-      const editor = adapter.editor(); if (editor.tagName === 'TEXTAREA') editor.value = ''; else editor.textContent = '';
+      const before = w.fixture.executions;
+      await adapter.send(item.draft); await new Promise(resolve => setTimeout(resolve, 700));
+      assert(!w.fixture.view.queue.items.has('fixture_read'), 'manual send receipt did not complete queue');
+      assert(w.fixture.view.logs[0].status === 'SENT', 'manual send not logged');
+      assert(w.fixture.executions === before, 'delivery executed tool again');
+    });
+    await check(`${provider}: two results in one manual message both finish without replay`, async () => {
+      const before = w.fixture.executions;
+      w.fixture.addAssistant({ id: 'fixture_multi_a', tool: 'list_files', args: {} });
+      w.fixture.addAssistant({ id: 'fixture_multi_b', tool: 'read_file', args: { filePath: 'demo.js' } });
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const a = w.fixture.view.queue.items.get('fixture_multi_a'), b = w.fixture.view.queue.items.get('fixture_multi_b');
+      await w.fixture.actions.run(a); await w.fixture.actions.insert(a);
+      await w.fixture.actions.run(b); await w.fixture.actions.insert(b);
+      await adapter.send(b.draft); await new Promise(resolve => setTimeout(resolve, 700));
+      assert(!w.fixture.view.queue.items.has(a.call.id) && !w.fixture.view.queue.items.has(b.call.id), 'combined receipt incomplete');
+      assert(w.fixture.executions === before + 2, 'combined receipt repeated tool');
     });
     await check(`${provider}: edit preview is required before apply`, async () => {
       w.fixture.addAssistant({ id: 'fixture_patch', tool: 'patch_file', args: { filePath: 'demo.js', oldText: 'old', newText: 'new', expectedHash: 'test-hash' } });
@@ -92,6 +107,58 @@
       await new Promise(resolve => setTimeout(resolve, 2500));
       assert(w.fixture.sends === before, 'submitted existing draft'); assert(w.fixture.view.auto.paused, 'must pause on draft');
       assert((editor.value || editor.textContent) === 'user draft', 'draft changed');
+    });
+    await check(`${provider}: resume delivers ready result without executing again`, async () => {
+      const item = w.fixture.view.queue.items.get('fixture_draft'), before = w.fixture.executions;
+      const editor = adapter.editor(); if (editor.tagName === 'TEXTAREA') editor.value = ''; else editor.textContent = '';
+      await w.fixture.actions.pause(); await new Promise(resolve => setTimeout(resolve, 1000));
+      assert(!w.fixture.view.queue.items.has(item.call.id), 'ready result not delivered');
+      assert(w.fixture.executions === before, 'resume repeated execution');
+    });
+    await check(`${provider}: failed patch preview returns error to provider without executing`, async () => {
+      w.fixture.setPolicy({ autoEdit: true, autoInsert: true, autoSend: true, maxSteps: 3 });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      w.fixture.setPreviewError('oldText ditemukan 0 kali; harus tepat satu.');
+      const before = w.fixture.executions, sends = w.fixture.sends;
+      w.fixture.addAssistant({ id: 'fixture_bad_patch', tool: 'patch_file', args: { filePath: 'demo.js', oldText: 'missing', newText: 'new', expectedHash: 'test-hash' } });
+      await new Promise(resolve => setTimeout(resolve, 2800));
+      assert(w.fixture.executions === before, 'failed preview executed');
+      assert(w.fixture.sends === sends + 1, 'preview error not sent');
+      assert(w.fixture.view.logs[0].formatted.includes('oldText ditemukan 0 kali'), 'error detail missing');
+      assert(!w.fixture.view.queue.items.has('fixture_bad_patch'), 'error stuck pending');
+      w.fixture.setPreviewError(null);
+    });
+    await check(`${provider}: unconfirmed send is never dispatched again on resume`, async () => {
+      const item = (await w.fixture.view.queue.add({ id: 'uncertain_send', tool: 'read_file', args: { filePath: 'demo.js' } }, w.fixture.state())).item;
+      item.source = adapter.responseNodes().at(-1); w.fixture.setAcceptSend(false);
+      const before = w.fixture.sends, executions = w.fixture.executions;
+      await w.fixture.actions.run(item); await new Promise(resolve => setTimeout(resolve, 3700));
+      assert(item.state === 'IN_DRAFT' && item.sendDispatched && w.fixture.view.auto.paused, 'uncertain send must remain tracked and paused');
+      assert(w.fixture.sends === before + 1, 'first send missing or repeated');
+      await w.fixture.actions.pause(); await new Promise(resolve => setTimeout(resolve, 500));
+      assert(w.fixture.sends === before + 1 && w.fixture.executions === executions + 1, 'resume repeated uncertain send or execution');
+      w.fixture.setAcceptSend(true); await adapter.send(item.draft); await new Promise(resolve => setTimeout(resolve, 700));
+      assert(!w.fixture.view.queue.items.has('uncertain_send'), 'manual resolution did not complete');
+    });
+    await check(`${provider}: manual pause persists after a manual delivery`, async () => {
+      await w.fixture.actions.pause();
+      const item = (await w.fixture.view.queue.add({ id: 'manual_pause', tool: 'read_file', args: { filePath: 'demo.js' } }, w.fixture.state())).item;
+      item.source = adapter.responseNodes().at(-1);
+      await w.fixture.actions.run(item); await w.fixture.actions.insert(item); await adapter.send(item.draft);
+      await new Promise(resolve => setTimeout(resolve, 700));
+      assert(!w.fixture.view.queue.items.has('manual_pause'), 'receipt missing while paused');
+      assert(w.fixture.view.auto.paused && w.fixture.view.auto.pauseKind === 'manual', 'manual pause was overridden');
+      w.fixture.setPolicy({ autoRead: true, autoInsert: true, autoSend: true, maxSteps: 3 });
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert(!w.fixture.view.auto.paused, 'explicit policy update should resume');
+    });
+    await check(`${provider}: already submitted legacy result is never re-executed`, async () => {
+      const before = w.fixture.executions;
+      w.fixture.addAssistant({ id: 'fixture_legacy', tool: 'write_file', args: { filePath: 'already.txt', content: 'done', expectedHash: 'missing' } });
+      w.fixture.addUser('[TOOL_RESULT id="fixture_legacy" tool="write_file" status="OK"]\n```text\nAlready done\n```');
+      await new Promise(resolve => setTimeout(resolve, 2300));
+      assert(!w.fixture.view.queue.items.has('fixture_legacy'), 'submitted result queued again');
+      assert(w.fixture.executions === before, 're-executed submitted tool');
     });
     await check(`${provider}: navigation cancels pending cards without readmitting old DOM`, async () => {
       w.history.pushState({}, '', `/tests/fixtures/${provider}-next`);

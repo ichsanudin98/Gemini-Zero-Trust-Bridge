@@ -37,7 +37,7 @@ function stateFor(store, sender, url) {
   const conv = conversation(sender, url), binding = store.bindings[String(sender.tab.id)], s = binding && store.sessions[binding.port];
   return { ...conv, bound: Boolean(s), ...(s ? { port: s.port, workspace: s.workspace, workspaceId: s.workspaceId, serverId: s.serverId,
     profile: s.profile, allowGitWrite: s.allowGitWrite, dockerMode: s.dockerMode, bindingId: binding.id } : {}),
-    autoPolicy: binding?.policy || ZT.defaultPolicy() };
+    autoPolicy: binding?.policy || ZT.defaultPolicy(), policyRevision: binding?.policyRevision || null };
 }
 function scope(context) { return `${context.workspaceId}:${context.provider}:${context.conversationId}`; }
 function matches(a, b) { return ['bindingId', 'workspaceId', 'serverId', 'provider', 'conversationId', 'path'].every(key => a?.[key] === b?.[key]); }
@@ -86,7 +86,9 @@ async function handle(msg, sender) {
     const store = await getStore();
     const sessions = Object.fromEntries(Object.entries(store.sessions).map(([p, s]) => { const { token, ...safe } = s; return [p, safe]; }));
     const binding = store.bindings[String(msg.activeTabId)];
-    return { ok: true, sessions, boundPort: binding?.port || null, autoPolicy: binding?.policy || ZT.defaultPolicy(), bindingId: binding?.id || null };
+    let loopStatus = null;
+    if (binding) try { loopStatus = await chrome.tabs.sendMessage(Number(msg.activeTabId), { type: 'GET_LOOP_STATUS' }); } catch { /* tab needs reload */ }
+    return { ok: true, loopStatus, sessions, boundPort: binding?.port || null, autoPolicy: binding?.policy || ZT.defaultPolicy(), bindingId: binding?.id || null };
   }
   if (msg.type === 'CONNECT_SESSION') {
     const port = Number(msg.port), token = String(msg.token || '').trim();
@@ -143,7 +145,7 @@ async function handle(msg, sender) {
     await updateStore(store => {
       const b = store.bindings[msg.tabId];
       if (!b || b.id !== msg.bindingId) throw new Error('Binding berubah; buka ulang popup.');
-      b.policy = policy;
+      b.policy = policy; b.policyRevision = crypto.randomUUID();
       for (const key of Object.keys(store.budgets)) if (key.startsWith(`${b.id}:`)) delete store.budgets[key];
     });
     await notifyTab(msg.tabId); return { ok: true, autoPolicy: policy };
