@@ -79,11 +79,33 @@ export function workspace(root) {
     if (typeof args.expectedHash !== 'string' || args.expectedHash !== baseHash) throw new Error('expectedHash wajib cocok dengan versi file (atau missing untuk file baru). Baca ulang file sebelum mengedit.');
     let after;
     if (tool === 'patch_file') {
-      if (!exists || typeof args.oldText !== 'string' || !args.oldText) throw new Error('patch_file memerlukan file yang ada dan oldText.');
-      if (typeof args.newText !== 'string') throw new Error('newText harus string.');
-      const count = before.split(args.oldText).length - 1;
-      if (count !== 1) throw new Error(`oldText ditemukan ${count} kali; harus tepat satu.`);
-      after = before.replace(args.oldText, () => args.newText);
+      if (!exists) throw new Error('patch_file memerlukan file yang ada.');
+      if (args.edits !== undefined) {
+        if (args.oldText !== undefined || args.newText !== undefined) throw new Error('Gunakan oldText/newText atau edits, bukan keduanya.');
+        if (!Array.isArray(args.edits) || args.edits.length < 1 || args.edits.length > 20) throw new Error('edits harus array 1-20 hunk.');
+        const ranges = args.edits.map((hunk, i) => {
+          if (!hunk || typeof hunk !== 'object' || typeof hunk.oldText !== 'string' || !hunk.oldText || typeof hunk.newText !== 'string') {
+            throw new Error(`edits[${i}] memerlukan oldText tidak kosong dan newText string.`);
+          }
+          const first = before.indexOf(hunk.oldText);
+          if (first < 0) throw new Error(`edits[${i}].oldText ditemukan 0 kali; harus tepat satu.`);
+          if (before.indexOf(hunk.oldText, first + 1) >= 0) throw new Error(`edits[${i}].oldText ditemukan lebih dari satu kali; harus tepat satu.`);
+          return { start: first, end: first + hunk.oldText.length, newText: hunk.newText };
+        }).sort((a, b) => a.start - b.start);
+        for (let i = 1; i < ranges.length; i++) {
+          if (ranges[i].start < ranges[i - 1].end) throw new Error('Hunk pada edits saling tumpang tindih.');
+        }
+        let cursor = 0, parts = [];
+        for (const r of ranges) { parts.push(before.slice(cursor, r.start), r.newText); cursor = r.end; }
+        parts.push(before.slice(cursor));
+        after = parts.join('');
+      } else {
+        if (typeof args.oldText !== 'string' || !args.oldText) throw new Error('patch_file memerlukan file yang ada dan oldText.');
+        if (typeof args.newText !== 'string') throw new Error('newText harus string.');
+        const count = before.split(args.oldText).length - 1;
+        if (count !== 1) throw new Error(`oldText ditemukan ${count} kali; harus tepat satu.`);
+        after = before.replace(args.oldText, () => args.newText);
+      }
     } else {
       if (typeof args.content !== 'string') throw new Error('content harus string.');
       after = args.content;
@@ -108,14 +130,7 @@ export function workspace(root) {
   return { root, id: hash(root), inside, sensitive, resolve, read, walk, edit, apply };
 }
 
-// A single replacement hunk with unchanged prefix/suffix reduced to three context lines.
-// Every changed line is included; the UI can export the complete diff.
-export function diff(before, after, file) {
-  const a = before.split('\n'), b = after.split('\n');
-  let prefix = 0, suffix = 0;
-  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
-  if (before === after) return '(Tidak ada perubahan)';
-  while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+function singleHunkDiff(a, b, file, prefix, suffix) {
   const start = Math.max(0, prefix - 3);
   const context = Math.min(suffix, 3);
   return [`--- a/${file}`, `+++ b/${file}`,
@@ -125,4 +140,54 @@ export function diff(before, after, file) {
     ...b.slice(prefix, b.length - suffix).map(l => `+${l}`),
     ...a.slice(a.length - suffix, a.length - suffix + context).map(l => ` ${l}`),
   ].join('\n');
+}
+
+// Unified diff with 3-line context hunks; falls back to single hunk for huge spans.
+export function diff(before, after, file) {
+  if (before === after) return '(Tidak ada perubahan)';
+  const a = before.split('\n'), b = after.split('\n');
+  let prefix = 0, suffix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  const aMid = a.slice(prefix, a.length - suffix), bMid = b.slice(prefix, b.length - suffix);
+  const m = aMid.length, n = bMid.length;
+  if (m * n > 2500000 || m === 0 || n === 0) return singleHunkDiff(a, b, file, prefix, suffix);
+  const w = n + 1, dp = new Int32Array((m + 1) * w);
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      dp[i * w + j] = aMid[i] === bMid[j] ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+    }
+  }
+  const ops = [];
+  for (let k = 0; k < prefix; k++) ops.push([' ', a[k], k + 1, k + 1]);
+  let i = 0, j = 0;
+  while (i < m && j < n) {
+    if (aMid[i] === bMid[j]) { ops.push([' ', aMid[i], prefix + i + 1, prefix + j + 1]); i++; j++; }
+    else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) { ops.push(['-', aMid[i], prefix + i + 1, prefix + j + 1]); i++; }
+    else { ops.push(['+', bMid[j], prefix + i + 1, prefix + j + 1]); j++; }
+  }
+  while (i < m) { ops.push(['-', aMid[i], prefix + i + 1, prefix + j + 1]); i++; }
+  while (j < n) { ops.push(['+', bMid[j], prefix + i + 1, prefix + j + 1]); j++; }
+  for (let k = 0; k < suffix; k++) ops.push([' ', a[a.length - suffix + k], a.length - suffix + k + 1, b.length - suffix + k + 1]);
+  const hunks = [];
+  let idx = 0;
+  while (idx < ops.length) {
+    if (ops[idx][0] === ' ') { idx++; continue; }
+    const start = Math.max(0, idx - 3);
+    let end = idx;
+    while (end < ops.length) {
+      if (ops[end][0] !== ' ') { end++; continue; }
+      let nextChange = end;
+      while (nextChange < ops.length && ops[nextChange][0] === ' ' && nextChange - end <= 6) nextChange++;
+      if (nextChange < ops.length && ops[nextChange][0] !== ' ') end = nextChange;
+      else break;
+    }
+    const stop = Math.min(ops.length, end + 3);
+    const slice = ops.slice(start, stop);
+    const oldStart = slice[0][2], newStart = slice[0][3];
+    const oldCount = slice.filter(o => o[0] !== '+').length, newCount = slice.filter(o => o[0] !== '-').length;
+    hunks.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`, ...slice.map(([kind, line]) => `${kind}${line}`));
+    idx = stop;
+  }
+  return [`--- a/${file}`, `+++ b/${file}`, ...hunks].join('\n');
 }

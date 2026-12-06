@@ -181,3 +181,46 @@ test('skills catalog uses authenticated bound context; skill reads obey Auto-Rea
   await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: context.bindingId, autoPolicy: {} });
   assert.equal((await h.send({ type: 'EXECUTE_TOOL', context, call: { ...call, id: 'revoked-skill' }, isAuto: true }, h.sender(1))).ok, false);
 });
+
+test('progress reads/reports are bound to workspace, respect edit permission and forward cursor', async () => {
+  const h = harness(); h.health.progress = true; await h.connect(1); const context = await h.state(1);
+  const cursor = { epoch: 'epoch', revision: 2 };
+  h.intercept(url => url.endsWith('/progress') ? { ok: true, cursor, changed: true } : null);
+  assert.equal((await h.send({ type: 'GET_PROGRESS', context }, h.sender(1))).cursor.revision, 2);
+  assert.equal((await h.send({ type: 'REPORT_PROGRESS', context, args: { summary: 'report', baseCursor: cursor } }, h.sender(1))).ok, false);
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: context.bindingId, autoPolicy: { autoEdit: true } });
+  assert.equal((await h.send({ type: 'REPORT_PROGRESS', context, args: { summary: 'report', baseCursor: cursor } }, h.sender(1))).ok, true);
+  assert.equal((await h.send({ type: 'GET_PROGRESS', context: { ...context, workspaceId: 'other' } }, h.sender(1))).ok, false);
+  const call = { id: 'progress-write', tool: 'write_file', args: { filePath: 'a.txt', content: 'a', expectedHash: 'missing' } };
+  await h.send({ type: 'EXECUTE_TOOL', context, call, progressCursor: cursor }, h.sender(1));
+  assert.equal(h.calls.at(-1).body.progressCursor.revision, 2);
+});
+
+
+test('delivery diagnostics are context scoped and strip payloads before storage or forwarding', async () => {
+  const h = harness(); await h.connect(1); const context = await h.state(1);
+  assert.equal((await h.send({ type: 'REPORT_DELIVERY_DIAGNOSTIC', context, diagnostic: { strategy: 'native', mismatch: 4, text: 'PRIVATE_BODY', token: 'PRIVATE_TOKEN' } }, h.sender(1))).ok, true);
+  assert.equal(h.calls.at(-1).url.endsWith('/diagnostics/delivery'), true);
+  assert.doesNotMatch(JSON.stringify(h.calls.at(-1).body), /PRIVATE_BODY|PRIVATE_TOKEN/);
+  await h.send({ type: 'SAVE_HISTORY', context, seen: [], logs: [] }, h.sender(1));
+  const saved = await h.send({ type: 'GET_HISTORY', context }, h.sender(1));
+  assert.equal(saved.history.deliveryDiagnostic.strategy, 'native');
+  assert.equal(saved.history.deliveryDiagnostic.mismatch, 4);
+  assert.doesNotMatch(JSON.stringify(saved.history), /PRIVATE_BODY|PRIVATE_TOKEN/);
+  assert.equal((await h.send({ type: 'REPORT_DELIVERY_DIAGNOSTIC', context: { ...context, bindingId: 'stale' }, diagnostic: {} }, h.sender(1))).ok, false);
+});
+
+test('multi-segment provider chat routes keep persistent IDs while new chats stay document-scoped', async () => {
+  const h = harness();
+  h.tabs[10] = { id: 10, url: 'https://gemini.google.com/u/1/app/chat-abc' };
+  h.tabs[11] = { id: 11, url: 'https://gemini.google.com/u/1/app' };
+  h.tabs[12] = { id: 12, url: 'https://gemini.google.com/gem/my-gem/chat-xyz' };
+  h.tabs[13] = { id: 13, url: 'https://chatgpt.com/g/g-custom/c/thread-99' };
+  h.tabs[14] = { id: 14, url: 'https://chatgpt.com/g/g-custom' };
+  for (const id of [10, 11, 12, 13, 14]) await h.connect(id);
+  assert.equal((await h.state(10)).conversationId, '/u/1/app/chat-abc');
+  assert.equal((await h.state(11)).conversationId, '/u/1/app#doc-11');
+  assert.equal((await h.state(12)).conversationId, '/gem/my-gem/chat-xyz');
+  assert.equal((await h.state(13)).conversationId, '/g/g-custom/c/thread-99');
+  assert.equal((await h.state(14)).conversationId, '/g/g-custom#doc-14');
+});

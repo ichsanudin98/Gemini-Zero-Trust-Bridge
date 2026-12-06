@@ -50,6 +50,7 @@ load_config() {
   DEFAULT_WORKSPACE=""
   DEFAULT_PORT="43110"
   DEFAULT_DOCKER=""
+  DEFAULT_TIMEOUT="30000"
   [ -f "$CONFIG_FILE" ] || return 0
   while IFS='=' read -r key val; do
     case "$key" in
@@ -57,6 +58,7 @@ load_config() {
       DEFAULT_WORKSPACE) DEFAULT_WORKSPACE="$val" ;;
       DEFAULT_PORT) DEFAULT_PORT="${val:-43110}" ;;
       DEFAULT_DOCKER) DEFAULT_DOCKER="$val" ;;
+      DEFAULT_TIMEOUT) DEFAULT_TIMEOUT="${val:-30000}" ;;
     esac
   done < "$CONFIG_FILE"
 }
@@ -68,6 +70,7 @@ EXT_IDS=${EXT_IDS//$'\n'/}
 DEFAULT_WORKSPACE=${DEFAULT_WORKSPACE//$'\n'/}
 DEFAULT_PORT=${DEFAULT_PORT//$'\n'/}
 DEFAULT_DOCKER=${DEFAULT_DOCKER//$'\n'/}
+DEFAULT_TIMEOUT=${DEFAULT_TIMEOUT//$'\n'/}
 EOF
 }
 
@@ -151,6 +154,7 @@ load_meta_of() {
   ACTIVE_WORKSPACE=""
   ACTIVE_PORT="$p"
   ACTIVE_DOCKER=""
+  ACTIVE_TIMEOUT="30000"
   local mf
   mf="$(meta_file_of "$p")"
   [ -f "$mf" ] || return 0
@@ -159,6 +163,7 @@ load_meta_of() {
       ACTIVE_WORKSPACE) ACTIVE_WORKSPACE="$val" ;;
       ACTIVE_PORT) ACTIVE_PORT="$val" ;;
       ACTIVE_DOCKER) ACTIVE_DOCKER="$val" ;;
+      ACTIVE_TIMEOUT) ACTIVE_TIMEOUT="${val:-30000}" ;;
     esac
   done < "$mf"
 }
@@ -282,6 +287,15 @@ configure_settings() {
     DEFAULT_DOCKER="$input_docker"
   fi
 
+  read -r -p "Default Command Timeout ms [100-300000] (${DEFAULT_TIMEOUT:-30000}): " input_timeout
+  if [ -n "$input_timeout" ]; then
+    if [[ "$input_timeout" =~ ^[0-9]+$ ]] && [ "$input_timeout" -ge 100 ] && [ "$input_timeout" -le 300000 ]; then
+      DEFAULT_TIMEOUT="$input_timeout"
+    else
+      echo -e "${YELLOW}Timeout tidak valid (gunakan 100-300000 ms); mempertahankan nilai lama.${NC}"
+    fi
+  fi
+
   save_config
   echo -e "${GREEN}Konfigurasi disimpan ke $CONFIG_FILE${NC}"
 }
@@ -291,6 +305,7 @@ start_server() {
   local arg_ws="${2:-}"
   local arg_port="${3:-}"
   local restart_docker="${4-__default__}"
+  local restart_timeout="${5-__default__}"
   load_config
   prune_stale_sessions
 
@@ -311,6 +326,12 @@ start_server() {
   local ws="${arg_ws:-$DEFAULT_WORKSPACE}"
   local docker_img="$DEFAULT_DOCKER"
   [ "$restart_docker" != "__default__" ] && docker_img="$restart_docker"
+  local cmd_timeout="${ZT_COMMAND_TIMEOUT:-${DEFAULT_TIMEOUT:-30000}}"
+  [ "$restart_timeout" != "__default__" ] && cmd_timeout="$restart_timeout"
+  if ! [[ "$cmd_timeout" =~ ^[0-9]+$ ]] || [ "$cmd_timeout" -lt 100 ] || [ "$cmd_timeout" -gt 300000 ]; then
+    echo -e "${RED}Command timeout tidak valid: $cmd_timeout (harus 100-300000 ms).${NC}"
+    return 1
+  fi
 
   if [ "$quick_mode" != "1" ] || [ -z "$ws" ]; then
     read -r -p "Workspace Path [${ws:-wajib diisi}]: " input_ws
@@ -364,7 +385,7 @@ start_server() {
   DEFAULT_WORKSPACE="$ws"
   save_config
 
-  local args=("$SERVER_JS" "--workspace" "$resolved_ws" "--ext-id" "$EXT_IDS" "--port" "$port")
+  local args=("$SERVER_JS" "--workspace" "$resolved_ws" "--ext-id" "$EXT_IDS" "--port" "$port" "--command-timeout" "$cmd_timeout")
   if [ -n "$docker_img" ]; then
     args+=("--docker" "$docker_img")
   fi
@@ -383,6 +404,7 @@ start_server() {
 ACTIVE_WORKSPACE=$resolved_ws
 ACTIVE_PORT=$port
 ACTIVE_DOCKER=$docker_img
+ACTIVE_TIMEOUT=$cmd_timeout
 EOF
 
   local token=""
@@ -470,8 +492,9 @@ restart_server() {
   load_meta_of "$p"
   local ws="$ACTIVE_WORKSPACE"
   local docker_img="$ACTIVE_DOCKER"
+  local cmd_timeout="$ACTIVE_TIMEOUT"
   stop_single_port "$p"
-  start_server 1 "$ws" "$p" "$docker_img"
+  start_server 1 "$ws" "$p" "$docker_img" "$cmd_timeout"
 }
 
 force_kill_all() {
@@ -498,6 +521,7 @@ show_session_detail() {
   echo -e "\n${GREEN}Status    : RUNNING (Port $p | PID $pid)${NC}"
   echo -e "Workspace : ${ACTIVE_WORKSPACE:-unknown}"
   echo -e "Docker    : ${ACTIVE_DOCKER:-OFF}"
+  echo -e "Timeout   : ${ACTIVE_TIMEOUT:-30000} ms"
   echo -e "Log (RAM) : $(log_file_of "$p")"
 
   local connection_code="ztbridge:v1:$p:$token"

@@ -14,6 +14,8 @@ The Node suite uses temporary workspaces, dummy secrets, an ephemeral-port bridg
 ## Browser fixtures
 
 ```bash
+node tests/run-browser-tests.mjs
+# Or manually:
 node tests/serve-fixtures.mjs
 ```
 
@@ -38,7 +40,7 @@ Use a disposable repository with dummy `.env`, ordinary UTF-8 files, a symlink t
 3. Approve `list_files`, `read_file`, and `search_text`. Insert results, verify exact draft and send manually. Try large output Copy/`.txt` fallback.
 4. Read a file hash; request a patch using it. Preview the full diff, apply it, and check disk. Change the file externally after preview; application must fail. Try a new file with `expectedHash: "missing"`.
 5. Reject/Skip a request, reload the page, and confirm the same ID does not execute again. A reused ID with different args should pause automation/report conflict.
-6. Enable Auto-Read for one binding. Make a trusted manual send and verify only the next new latest assistant response runs. Existing history must remain manual. Check step limit, Pause, Resume, and Off. Confirm another tab stays in Manual. Also test unlimited mode past 30 requests and a deliberate finite limit.
+6. Enable Auto-Read for one binding. Verify an active read runs without a separate trusted-send prerequisite, including when the permission was enabled before the request or while it was pending. Older requests superseded by a new user task must not run or appear as an approval blocker. Check step limit, Pause, Resume, and Off. Confirm another tab stays in Manual. Also test unlimited mode past 30 requests and a deliberate finite limit.
 7. Enable Auto-Insert/Send only in the disposable chat. Check empty-editor insertion, full-text preservation, single accepted send, and a pause when editor/send readiness is missing. Pre-existing drafts must prevent automatic insertion/submission.
 8. Enable Auto-Edit deliberately. Use an expected hash; verify a changed file is rejected and its error is returned according to Auto-Insert/Send permissions; the model must read again before creating a corrected call. Routine build/test/lint commands may run automatically only with Auto-Tasks and an enabled toolchain. Installation, arbitrary runners and Git rm must remain manual. Local Git add/commit require both Auto-Tasks and Git Write.
 9. Bind a different workspace while a card is pending; old cards must be discarded. Navigate to another chat while a command runs; its output must not enter the new chat. Returning to an earlier conversation must load its scoped log.
@@ -81,7 +83,7 @@ For 2.3, the browser fixtures exercise npm, pytest, Go and Gradle auto execution
 
 ## Recovery (2.4)
 
-Editor absence/generation and an unavailable send button wait with 1–8 second backoff. Since 2.6.1, transient editor/send readiness waits continue without the former 60-second manual-attention cutoff. An occupied user draft waits without a deadline and resumes when empty; edited/partially inserted bridge drafts and dispatched-but-unconfirmed sends stay manual. The provider suite checks draft recovery and send-button recovery without execution replay on all three providers.
+Editor absence/generation and an unavailable send button wait with 1–8 second backoff. Since 2.6.1, transient editor/send readiness waits continue without the former 60-second manual-attention cutoff. An occupied user draft waits without a deadline and resumes when empty; edited/partially inserted bridge drafts still require checking. Dispatched-but-unconfirmed sends wait for a matching receipt without sending again; late confirmation resumes the permitted queue automatically. The provider suite checks draft recovery and send-button recovery without execution replay on all three providers.
 
 The worker makes at most three recovery attempts after transport failures. `/result` is an authenticated read-only lookup of the exact provider/conversation/request ID and argument fingerprint. Existing results are returned without execution; only an explicit notFound from the same server/workspace permits redispatch with the identical deduplicated ID. A restarted server or unsupported lookup fails closed as uncertain. Network tests cover a lost result, missing request, restarted server and old endpoint. No recovery creates a fresh execution ID.
 
@@ -100,3 +102,39 @@ Core tests identify raw newlines without repairing or echoing source. Browser fi
 ## Composer recovery (2.6.1)
 
 `tests/adapter-recovery.html` runs focused adapter tests for all providers: ignored input returns retryable, delayed accepted paste commits once, partial input and user drafts stay untouched, disabled composers wait, and a composer replaced after dispatch is not mistaken for receipt. Browser-controller regression tests cover hidden streaming/disabled editor decoys, a composer replacement before dispatch, and enabling a previously disabled editor, verifying a single tool execution and a single send. A simulated 65-second clock jump checks that readiness waits do not force a manual pause; focusing the page wakes delivery after the clock is restored. Existing uncertain-send and cancellation checks remain active.
+
+## Shared progress (2.7)
+
+`tests/progress.test.mjs` verifies journal persistence, reported vs recorded data, CAS collisions, compaction, exclusive ownership, interrupted operations, and rejected symlink/hardlink state files. HTTP tests simulate Gemini → ChatGPT → Gemini and concurrent mutation attempts: outdated cursors are refused before executing, checkpoints cannot overwrite newer reports, and endpoints enforce authentication/context. Core/worker tests exercise payload/Handoff limits, edit-only report publishing and cursor forwarding.
+
+`tests/progress-sync.html` uses a shared fake journal and real controller/adapters: one provider works, another receives context before any stale tool runs, returning to the old chat imports new work, a fresh Claude chat receives both progress and protocol bootstrap, manual sync resolves Activity after sending, Handoff reads the newest global facts, and a final assistant summary checkpoints once without generating a self-sync loop. These are local fixture tests; model interpretation on real provider pages still needs live smoke validation.
+
+
+## Stable draft verification
+
+The adapter recovery runner (`tests/adapter-recovery.html`) also covers intermediate partial input completing later, composer replacement during insertion, rechecking a timed-out partial draft without appending, late complete draft adoption, transient exact matches followed by edits, and CRLF/paragraph serialization with blank lines and indentation. Each case runs against Gemini, ChatGPT and Claude fixtures. The controller runner supports `?provider=gemini`, `?provider=chatgpt` or `?provider=claude` for focused runs, and checks the visible verification status and exactly one execution, insertion and accepted send for staged provider input.
+
+Insertion verification observes up to three seconds and requires a complete match stable for at least 300 ms on the same composer. Nonempty mismatches are preserved for review; retry retains the expected draft and verifies it instead of appending another copy. Missing or empty editors remain recoverable readiness waits. These local fixtures do not replace authenticated provider testing.
+
+
+## Automatic receipt recovery (2.7.1)
+
+Open `tests/delivery-receipts.html` for targeted controller regressions against all three providers: flattened receipts with detached request elements, failed typecheck feedback followed by an automatic read, a receipt arriving after the six-second fast confirmation window while the next read is queued, and reused user/assistant DOM elements. The late case asserts one execution/send per request, automatic transfer to history, no approval label on an already permitted read, no forced pause, and continued work without interaction.
+
+Core/adapter tests also cover wrapped protocol attributes, invalid-request feedback receipts, wrong IDs/statuses/tools/revisions, quoted examples and a rerendered preexisting receipt that must not confirm a new send. A matching anchored header remains required; neither an empty composer nor a new AI response alone acknowledges delivery. Manual pause/Off and navigation invalidation remain authoritative.
+
+
+## Permission-driven automation (2.7.2)
+
+`tests/permission-automation.html` runs nine controller checks per provider: permission already granted before a new AGENTS.md read without arming, granting read permission to a pending read, enabling Auto-Send for existing invalid-JSON feedback, preventing an edit with read-only permission then automatically applying that edit when granted, processing multiple requests from the same task, excluding superseded requests, and using preexisting automatic permissions after mount without another Send or Resume gesture, recovering a provider-retained complete draft after reload, and recovering an editor remount without re-executing the tool. The `allowAuto` queue flag and “Permintaan sebelumnya” UI category no longer exist. Current worker/server permissions remain authoritative.
+
+
+## Native draft roundtrip (2.7.3)
+
+`tests/draft-roundtrip.html` exercises actual browser editing instead of only the mock paste handler. It reproduces native `insertText` storing the first line as a bare text node followed by DIV lines; the old reader incorrectly joined the header to the first body line. Twenty Gemini/Claude checks cover direct native roundtrips, adopting an existing complete native draft without another input event, the real adapter native fallback through exact verification and one accepted send, repeated blank lines, indentation, tabs, code fences and mixed inline/block markup. All data is local sample text; there are no authenticated provider requests. The mock paste tests remain separate coverage and are not evidence of live-provider acceptance.
+
+## Native-first Gemini delivery (2.7.4)
+
+The native draft runner now defines 26 checks, including bypassing a clipboard formatter, staged native input with one insertion/send, exact rendered-text agreement for alternate block markup, and a true mismatch that never sends. The controller's staged-input check listens to native `input` for Gemini, while other providers retain their appropriate input/paste path. Node tests verify diagnostics sanitization, binding validation, persistence through normal history saves and authenticated server auditing without payload disclosure.
+
+Validation on 2026-12-06: the earlier 25-check draft runner and 27 permission checks passed. The subsequent staged-native case and corrected controller event listener have syntax validation, but their browser rerun was blocked by the browser tool's URL security policy when reopening the unavailable test tabs. They are not recorded as passing. Authenticated Gemini delivery remains unverified in this environment.

@@ -13,14 +13,16 @@ header { padding:16px 18px 12px; background:#1a2225; }
 .brand img { width:28px; height:28px; }
 #title { font-size:15px; font-weight:600; letter-spacing:-.2px; }
 #workspace { font-size:12px; }
-.tools { display:flex; gap:4px; margin-top:12px; }
-button { font:inherit; font-size:14px; font-weight:600; color:var(--ink); border:1px solid #617872; background:transparent; border-radius:7px; padding:9px 12px; cursor:pointer; transition:background-color .15s; }
+.tools { display:flex; gap:8px; margin-top:12px; }
+button { font:inherit; font-size:14px; font-weight:600; color:var(--ink); border:1px solid #617872; background:transparent; border-radius:7px; padding:9px 12px; cursor:pointer; transition:background-color .15s, border-color .15s; }
 button:hover { background:#252c30; }
 button:disabled { opacity:.55; cursor:not-allowed; }
 button:focus-visible,textarea:focus-visible,input:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
-.plain,.tools button,#min,#pause,#off { border:0; color:var(--muted); background:transparent; font-size:13px; padding:7px 9px; }
+.plain,#min,#pause,#off { border:0; color:var(--muted); background:transparent; font-size:13px; padding:7px 9px; }
+.tools button { border:1px solid #3c4b4f; background:#222c30; color:var(--ink); font-size:13px; padding:6px 12px; border-radius:7px; }
 #min { font-size:19px; width:34px; height:34px; padding:0; }
-.tools button:hover,#min:hover,#pause:hover,#off:hover,.plain:hover { background:#2c383a; color:var(--ink); }
+.tools button:hover { background:#2c383a; border-color:#617872; }
+#min:hover,#pause:hover,#off:hover,.plain:hover { background:#2c383a; color:var(--ink); }
 .primary,.blue { background:var(--accent); color:#102b27; border-color:var(--accent); min-height:44px; }
 .primary:hover,.blue:hover { background:#a0eedc; }
 .danger { color:#f3aaa4; border-color:transparent; }
@@ -38,7 +40,11 @@ button:focus-visible,textarea:focus-visible,input:focus-visible,summary:focus-vi
 .tabs #clear { font-size:12px; font-weight:400; margin-left:auto; white-space:normal; }
 .count { margin-left:5px; padding:1px 5px; border-radius:4px; background:#30413d; color:#d2e6dc; font-size:11px; }
 .body { min-height:40px; }
-.empty { padding:22px 18px; margin:0; color:var(--muted); }
+.empty { padding:20px 18px; margin:0; color:var(--muted); line-height:1.55; }
+.unbound { padding:16px 18px; }
+.unbound p { margin:0 0 8px; }
+.unbound p:last-of-type { margin-bottom:10px; }
+.unbound .plain { padding:5px 0; font-weight:500; }
 .card { padding:18px; overflow-wrap:anywhere; border-bottom:1px solid var(--line); }
 .card:last-child { border-bottom:0; }
 h3 { margin:0; font-size:14px; font-weight:600; }
@@ -65,6 +71,8 @@ summary { cursor:pointer; padding:3px 0; }
 .error-reason { padding:12px; border-radius:7px; color:#f3aaa4; background:#3b2829; font-size:13px; }
 .delivery { color:var(--muted); line-height:1.55; }
 .notice { padding:12px 18px; color:#cfdfd9; background:#203c36; font-size:14px; overflow-wrap:anywhere; }
+.notice[data-tone=warn] { color:#f0cf8b; background:#3a3021; }
+.notice[data-tone=error] { color:#f3aaa4; background:#3b2829; }
 .utility { margin:0; padding:10px 18px; border-top:1px solid var(--line); }
 .utility > summary { font-size:13px; }
 .utility button { margin-top:8px; }
@@ -88,8 +96,10 @@ input { accent-color:var(--accent); }
   $('brandIcon').src = chrome.runtime.getURL('icons/icon-48.png');
   const on = (id, fn) => $(id).addEventListener('click', event => { if (event.isTrusted) Promise.resolve(fn()).catch(err => notice(err.message)); });
   let noticeTimer;
-  const notice = (text, { transient = false } = {}) => {
+  const notice = (text, { transient = false, tone } = {}) => {
     clearTimeout(noticeTimer);
+    const resolvedTone = tone || (/gagal|error|ditolak|dipakai ulang|terlalu besar|belum dapat|berubah|tidak valid/i.test(text) ? 'error' : /dijeda|menunggu|progres terbaru|periksa/i.test(text) ? 'warn' : 'info');
+    $('notice').dataset.tone = resolvedTone;
     $('notice').textContent = text; $('notice').classList.toggle('hidden', !text);
     if (transient && text) noticeTimer = setTimeout(() => { $('notice').textContent = ''; $('notice').classList.add('hidden'); }, 3000);
   };
@@ -159,26 +169,31 @@ input { accent-color:var(--accent); }
     const btn = el('button', text, cls); btn.disabled = disabled;
     btn.addEventListener('click', event => { if (event.isTrusted) Promise.resolve(fn()).catch(err => notice(err.message)); }); return btn;
   };
-  const labels = { list_skills: 'Cari skill lokal', read_skill: 'Baca skill', list_files: 'Daftar file', read_file: 'Baca file', search_text: 'Cari teks', patch_file: 'Ubah file', write_file: 'Tulis file', run_command: 'Jalankan perintah' };
+  const labels = { read_progress: 'Baca progres', update_progress: 'Simpan progres', workspace_sync: 'Sinkronisasi konteks', list_skills: 'Cari skill lokal', read_skill: 'Baca skill', list_files: 'Daftar file', read_file: 'Baca file', read_files: 'Baca beberapa file', search_text: 'Cari teks', patch_file: 'Ubah file', write_file: 'Tulis file', run_command: 'Jalankan perintah' };
   const states = { PENDING: 'Perlu persetujuan', PREVIEWING: 'Menyiapkan diff…', RUNNING: 'Menjalankan…', READY: 'Hasil siap', IN_DRAFT: 'Di draft', ERROR: 'Perlu diperiksa' };
-  const historyStates = { SENT: 'Terkirim', SKIPPED: 'Dilewati', REJECTED: 'Ditolak', ERROR: 'Gagal', OK: 'Selesai' };
+  const historyStates = { STALE: 'Dibatalkan · konteks berubah', SENT: 'Terkirim', SKIPPED: 'Dilewati', REJECTED: 'Ditolak', ERROR: 'Gagal', OK: 'Selesai' };
   function renderDiff(diff) {
     const pre = el('pre', undefined, 'diff'); pre.setAttribute('aria-label', 'Diff perubahan');
     for (const line of String(diff).split('\n')) pre.append(el('span', line || ' ', line.startsWith('@@') || line.startsWith('---') || line.startsWith('+++') ? 'meta' : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'remove' : ''));
     return pre;
   }
   const tabLabel = (id, text, count) => { $(id).replaceChildren(document.createTextNode(text), el('span', String(count), 'count')); };
+  const toolsBar = shadow.querySelector('.tools'), tabsBar = shadow.querySelector('.tabs');
   function render({ adapter, state, queue, logs, auto, diagnostics, notes }) {
     $('title').textContent = 'Zero Trust Bridge';
-    $('workspace').textContent = state.bound ? `${state.workspace} · ${adapter.name} · :${state.port}${state.dockerMode ? ' · Docker' : ''}` : 'Hubungkan workspace melalui popup ekstensi';
+    $('workspace').textContent = state.bound ? `${state.workspace} · ${adapter.name} · :${state.port}${state.dockerMode ? ' · Docker' : ''}` : 'Belum terhubung';
     if (shadow.activeElement !== $('notes')) $('notes').value = notes || '';
     const p = state.autoPolicy || ZT.defaultPolicy(), autoOn = p.autoRead || p.autoEdit || p.autoTasks || p.autoInsert;
+    toolsBar.classList.toggle('hidden', !state.bound);
+    tabsBar.classList.toggle('hidden', !state.bound);
+    utility.classList.toggle('hidden', !state.bound);
     $('auto').classList.toggle('hidden', !state.bound);
     $('auto').dataset.paused = String(auto.paused && autoOn && auto.pauseKind !== 'manual');
     $('autoSummary').textContent = `${!autoOn ? 'Otomatisasi mati' : auto.paused ? auto.pauseKind === 'manual' ? 'Dijeda' : 'Perlu perhatian' : auto.waiting ? auto.waiting.reason : ZT.policyLabel(p)}${p.maxSteps > 0 ? ` · ${auto.steps}/${p.maxSteps}` : ''}${auto.paused && autoOn ? ` · ${auto.reason || 'Periksa hasil atau draft.'}` : ''}`;
     $('pause').textContent = auto.paused ? 'Lanjutkan' : 'Jeda';
     $('pause').hidden = !autoOn; $('off').hidden = !autoOn;
-    $('diagPanel').textContent = `Provider: ${diagnostics.provider} | Editor: ${diagnostics.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diagnostics.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diagnostics.responses} | Generating: ${diagnostics.generating ? 'ya' : 'tidak'} | Draft: ${diagnostics.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
+    const diagText = `Provider: ${diagnostics.provider} | Build: ${diagnostics.build || 'unknown'} | Editor: ${diagnostics.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diagnostics.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diagnostics.responses} | Generating: ${diagnostics.generating ? 'ya' : 'tidak'} | Draft: ${diagnostics.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diagnostics.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diagnostics.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
+    $('diagPanel').textContent = diagText;
     tabLabel('pending', 'Aktivitas', queue.items.size); tabLabel('logs', 'Riwayat', logs.length);
     $('pending').setAttribute('aria-pressed', String(mode === 'pending')); $('logs').setAttribute('aria-pressed', String(mode === 'logs'));
     $('clear').textContent = mode === 'pending' ? 'Lewati semua' : 'Hapus riwayat';
@@ -188,27 +203,47 @@ input { accent-color:var(--accent); }
     if (nextScope !== renderScope) entryViews.clear();
     renderScope = nextScope;
     const body = $('body'); body.replaceChildren();
+    if (!state.bound) {
+      const box = el('div', undefined, 'unbound');
+      box.append(
+        el('p', 'Tab ini belum terhubung ke workspace.'),
+        el('p', 'Klik ikon Zero Trust Bridge di toolbar Chrome untuk menghubungkan, lalu mulai dari mode Manual atau Baca.', 'muted'),
+        button(diagnosticsOpen ? 'Sembunyikan diagnostik' : 'Diagnostik halaman', () => {
+          diagnosticsOpen = !diagnosticsOpen; $('diagPanel').classList.toggle('hidden', !diagnosticsOpen); actions.refresh();
+        }, 'plain'),
+      );
+      if (diagnosticsOpen) box.append(el('p', diagText, 'muted'));
+      body.append(box);
+      restoreBody(savedView);
+      return;
+    }
     if (mode === 'pending') {
-      if (!queue.items.size) body.append(el('p', state.bound ? 'Siap menerima permintaan berikutnya dari AI.' : 'Hubungkan workspace melalui popup ekstensi.', 'empty'));
+      if (!queue.items.size) body.append(el('p', logs.length ? 'Siap menerima permintaan berikutnya dari AI.' : 'Siap. Klik Prompt di atas, lalu tempel bersama tugasmu di chat.', 'empty'));
       for (const item of [...queue.items.values()].reverse()) {
         const failed = item.result ? !item.result.ok : item.state === 'ERROR';
+        const permittedAuto = ZT.autoEligible(item.call, p, state), queuedAuto = permittedAuto;
+        const awaitingReceipt = [...queue.items.values()].some(entry => entry.sendDispatched);
+        const pendingLabel = queuedAuto ? auto.paused ? 'Dijeda' : awaitingReceipt ? 'Menunggu konfirmasi' : 'Antrean otomatis' : 'Perlu persetujuan';
         const delivered = item.state === 'IN_DRAFT', completed = Boolean(item.result);
         const card = el('article', undefined, `card ${failed ? 'error' : delivered ? 'in-draft' : completed ? 'ready' : ''}`);
         card.dataset.entry = `pending:${item.call.id}`;
-        const target = item.result?.skill?.name ? `${item.result.skill.name} · ${item.call.args.path || 'SKILL.md'}` : ZT.target(item.call);
+        const target = item.syncProgress ? `${item.syncSource ? `Dari ${item.syncSource} · ` : ''}Revisi ${item.progressCursor.revision}` : item.result?.skill?.name ? `${item.result.skill.name} · ${item.call.args.path || 'SKILL.md'}` : ZT.target(item.call);
         if (completed) {
           const symbol = el('div', failed ? '!' : '✓', 'status-icon'); symbol.setAttribute('aria-hidden', 'true'); card.append(symbol);
-          card.append(el('h3', item.formatError ? 'Format request tidak valid' : item.rejected ? 'Permintaan ditolak' : failed ? 'Permintaan belum berhasil' : item.result.unchanged ? 'File tidak berubah' : ZT.editTools.has(item.call.tool) ? 'Perubahan diterapkan' : 'Hasil siap', 'status-title'));
+          card.append(el('h3', item.syncProgress ? 'Progres terbaru siap' : item.formatError ? 'Format request tidak valid' : item.rejected ? 'Permintaan ditolak' : failed ? 'Permintaan belum berhasil' : item.result.unchanged ? 'File tidak berubah' : ZT.editTools.has(item.call.tool) ? 'Perubahan diterapkan' : 'Hasil siap', 'status-title'));
           if (!item.formatError) card.append(el('p', target, 'muted'));
           if (failed) card.append(el('p', item.result.error || item.error || 'Periksa detail error.', 'error-reason'));
-          const delivery = delivered ? item.sendDispatched ? 'Pengiriman belum terkonfirmasi. Periksa chat; hasil tidak dikirim ulang otomatis.' : `${failed ? 'Error' : 'Hasil'} sudah masuk draft ${adapter.name}. Kirim di chat untuk melanjutkan.` : `${failed ? 'Error' : 'Hasil'} siap dimasukkan ke chat${failed ? ' agar AI dapat memperbaiki permintaannya' : ''}.`;
+          const delivery = item.deliveryPhase || (item.pendingDraft ? 'Hasil sudah dicoba dimasukkan. Isi draft belum terverifikasi lengkap.' : '') || (delivered ? item.sendDispatched ? 'Menunggu konfirmasi pesan terkirim. Diperiksa otomatis tanpa mengirim ulang.' : `${failed ? 'Error' : 'Hasil'} sudah masuk draft ${adapter.name}. Kirim di chat untuk melanjutkan.` : `${failed ? 'Error' : 'Hasil'} siap dimasukkan ke chat${failed ? ' agar AI dapat memperbaiki permintaannya' : ''}.`);
           card.append(el('p', delivery, 'delivery'));
         } else {
           const heading = el('div', undefined, 'activity-title');
-          heading.append(el('h3', labels[item.call.tool] || item.call.tool), el('span', states[item.state] || item.state, 'badge')); card.append(heading, el('div', target, 'target'));
+          const elapsed = item.startedAt && ['RUNNING', 'PREVIEWING'].includes(item.state) ? Math.floor((Date.now() - item.startedAt) / 1000) : 0;
+          const stateBadge = item.state === 'PENDING' ? pendingLabel : `${states[item.state] || item.state}${elapsed >= 1 ? ` (${elapsed} dtk)` : ''}`;
+          heading.append(el('h3', labels[item.call.tool] || item.call.tool), el('span', stateBadge, 'badge')); card.append(heading, el('div', target, 'target'));
+          if (item.state === 'PENDING' && queuedAuto && awaitingReceipt) card.append(el('p', 'Menunggu hasil sebelumnya tercatat terkirim. Akan lanjut otomatis.', 'muted'));
           if (item.call.tool === 'run_command') {
             const kind = ZT.commandKind(item.call);
-            const reason = kind === 'manual' ? 'Perintah ini membutuhkan persetujuan, meskipun otomatisasi aktif.' : ['task', 'git-local'].includes(kind) && !p.autoTasks ? 'Perintah rutin. Aktifkan Baca + edit atau opsi perintah rutin di popup agar berjalan otomatis.' : kind === 'git-local' && !state.allowGitWrite ? 'Izinkan perubahan Git lokal pada Akses perintah agar add/commit dapat otomatis.' : kind === 'task' && !ZT.autoEligible(item.call, p, state) ? 'Toolchain perintah ini belum diizinkan pada workspace.' : !item.allowAuto ? 'Permintaan lama tetap manual. Kirim tugas baru untuk melanjutkan otomatis.' : '';
+            const reason = kind === 'manual' ? 'Perintah ini membutuhkan persetujuan, meskipun otomatisasi aktif.' : ['task', 'git-local'].includes(kind) && !p.autoTasks ? 'Perintah rutin. Aktifkan Baca + edit atau opsi perintah rutin di popup agar berjalan otomatis.' : kind === 'git-local' && !state.allowGitWrite ? 'Izinkan perubahan Git lokal pada Akses perintah agar add/commit dapat otomatis.' : kind === 'task' && !ZT.autoEligible(item.call, p, state) ? 'Toolchain perintah ini belum diizinkan pada workspace.' : '';
             if (reason) card.append(el('p', reason, 'muted'));
           }
           if (item.error) card.append(el('p', item.error, 'error-reason'));
@@ -217,18 +252,18 @@ input { accent-color:var(--accent); }
           if (completed) { const details = el('details'); details.append(el('summary', 'Lihat perubahan'), renderDiff(item.preview.diff)); card.append(details); }
           else { card.append(renderDiff(item.preview.diff), el('p', 'Versi file cocok saat preview. Diperiksa kembali sebelum diterapkan.', 'muted')); }
         }
-        if (!item.formatError) {
+        if (!item.formatError && !item.syncProgress) {
           const requestDetails = el('details'); requestDetails.append(el('summary', 'Detail permintaan'), el('pre', JSON.stringify(item.call, null, 2))); card.append(requestDetails);
         }
         if (item.result && !item.formatError) {
           const output = item.result.ok ? item.result.output : item.result.error;
-          const resultDetails = el('details'); resultDetails.append(el('summary', item.result.ok ? 'Lihat hasil tool' : 'Detail error'), el('pre', output)); card.append(resultDetails);
+          const resultDetails = el('details'); resultDetails.append(el('summary', item.syncProgress ? 'Lihat progres terbaru' : item.result.ok ? 'Lihat hasil tool' : 'Detail error'), el('pre', output)); card.append(resultDetails);
         }
-        const row = el('div', undefined, 'row actions'), busy = ['RUNNING', 'PREVIEWING'].includes(item.state);
+        const row = el('div', undefined, 'row actions'), busy = item.inserting || ['RUNNING', 'PREVIEWING'].includes(item.state);
         if (item.state === 'IN_DRAFT') {
           row.append(button('Kembali ke chat', actions.focusChat));
         } else if (item.state === 'READY' || item.state === 'ERROR') {
-          if (item.result) row.append(button(item.formatError ? 'Minta AI memperbaiki' : item.result.ok ? 'Masukkan ke draft' : 'Masukkan error ke draft', () => actions.insert(item), 'blue', busy || Boolean(item.inserting)));
+          if (item.result) row.append(button(item.deliveryPhase || (item.pendingDraft ? 'Periksa draft lagi' : '') || (item.syncProgress ? 'Sinkronkan konteks' : item.formatError ? 'Minta AI memperbaiki' : item.result.ok ? 'Masukkan ke draft' : 'Masukkan error ke draft'), () => actions.insert(item), 'blue', busy || Boolean(item.inserting)));
           if (item.uncertain) row.append(button('Periksa hasil', () => actions.run(item), 'primary', busy));
           if (!item.result && !item.uncertain) row.append(button(ZT.editTools.has(item.call.tool) ? 'Siapkan ulang diff' : 'Coba lagi', () => ZT.editTools.has(item.call.tool) ? actions.prepare(item) : actions.run(item), '', busy));
         } else {
@@ -241,7 +276,7 @@ input { accent-color:var(--accent); }
               cb.addEventListener('change', event => { if (event.isTrusted) { item.confirmed = cb.checked; actions.refresh(); } });
               label.append(cb, document.createTextNode(' Saya sudah memeriksa dan menyetujui aksi Git ini')); card.append(label);
             }
-            row.append(button(busy ? 'Memproses…' : edit ? 'Terapkan perubahan' : 'Jalankan', () => actions.run(item), risky ? 'danger' : 'primary', busy || !state.bound || (risky && !item.confirmed)));
+            row.append(button(busy ? 'Memproses…' : queuedAuto && !auto.paused ? 'Menunggu otomatis…' : edit ? 'Terapkan perubahan' : 'Jalankan', () => actions.run(item), risky ? 'danger' : 'primary', busy || (queuedAuto && !auto.paused) || !state.bound || (risky && !item.confirmed)));
           }
         }
         if (!item.result) row.append(button('Tolak', () => actions.reject(item), 'danger', busy));

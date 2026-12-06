@@ -1,5 +1,5 @@
 ZT.adapters.gemini = () => ZT.createAdapter({
-  id: 'gemini', name: 'Gemini',
+  id: 'gemini', name: 'Gemini', nativeInsert: true,
   editors: ['rich-textarea [contenteditable="true"]', 'div.ql-editor[contenteditable="true"]', '[role="textbox"][contenteditable="true"]'],
   send: ['button.send-button', 'button[data-test-id="send-button"]', 'button[aria-label*="Send message" i]', 'button[aria-label*="Kirim pesan" i]'],
   stop: ['button[aria-label*="Stop response" i]', 'button[aria-label*="Stop generating" i]', 'button[aria-label*="Hentikan" i]', 'button.stop-button'],

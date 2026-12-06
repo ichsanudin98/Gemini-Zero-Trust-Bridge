@@ -17,7 +17,8 @@ function updateStore(change) {
 }
 async function callServer(session, route, body = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), route === '/execute' ? 40000 : route === '/health' ? 3000 : 8000);
+  const execTimeout = Math.max(40000, (Number(session.commandTimeout) || 30000) + 15000);
+  const timer = setTimeout(() => controller.abort(), route === '/execute' ? execTimeout : route === '/health' ? 3000 : 8000);
   try {
     const res = await fetch(`http://127.0.0.1:${session.port}${route}`, { method: 'POST', signal: controller.signal,
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.token}` }, body: JSON.stringify(body) });
@@ -30,13 +31,16 @@ function conversation(sender, url) {
   const provider = ZT.providerFor(url);
   if (!provider) throw new Error('Provider tidak didukung.');
   const pathname = new URL(url).pathname;
-  const existing = /^\/(c|chat)\/[^/]+/.test(pathname) || /^\/app\/[^/]+/.test(pathname);
+  const existing = /^\/(c|chat)\/[^/]+/.test(pathname)
+    || /^\/g\/[^/]+\/c\/[^/]+/.test(pathname)
+    || /^(?:\/u\/\d+)?\/app\/[^/]+/.test(pathname)
+    || /^(?:\/u\/\d+)?\/gem\/[^/]+\/[^/]+/.test(pathname);
   return { provider: provider.id, path: pathname, conversationId: existing ? pathname : `${pathname}#${sender.documentId || sender.tab.id}` };
 }
 function stateFor(store, sender, url) {
   const conv = conversation(sender, url), binding = store.bindings[String(sender.tab.id)], s = binding && store.sessions[binding.port];
   return { ...conv, bound: Boolean(s), ...(s ? { port: s.port, workspace: s.workspace, workspaceId: s.workspaceId, serverId: s.serverId,
-    skills: Boolean(s.skills), profile: s.profile, toolchains: s.toolchains, allowGitWrite: s.allowGitWrite, dockerMode: s.dockerMode, bindingId: binding.id } : {}),
+    progress: Boolean(s.progress), skills: Boolean(s.skills), profile: s.profile, toolchains: s.toolchains, allowGitWrite: s.allowGitWrite, dockerMode: s.dockerMode, bindingId: binding.id } : {}),
     autoPolicy: binding?.policy || ZT.defaultPolicy(), policyRevision: binding?.policyRevision || null };
 }
 function scope(context) { return `${context.workspaceId}:${context.provider}:${context.conversationId}`; }
@@ -167,6 +171,22 @@ async function handle(msg, sender) {
     await updateStore(store => { delete store.budgets[`${state.bindingId}:${state.conversationId}`]; });
     return { ok: true };
   }
+  if (msg.type === 'REPORT_DELIVERY_DIAGNOSTIC') {
+    const diagnostic = ZT.cleanDeliveryDiagnostic(msg.diagnostic);
+    await updateStore(store => { const history = store.histories[scope(state)] ||= {}; history.deliveryDiagnostic = diagnostic; });
+    try { return await callServer(session, '/diagnostics/delivery', { diagnostic,
+      context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: crypto.randomUUID() } }); }
+    catch { return { ok: true, localOnly: true }; }
+  }
+  if (msg.type === 'GET_PROGRESS' || msg.type === 'REPORT_PROGRESS') {
+    if (!session.progress) return { ok: true, supported: false };
+    if (msg.type === 'REPORT_PROGRESS' && !state.autoPolicy.autoEdit) throw new Error('Pembaruan progres otomatis belum diizinkan.');
+    const result = await callServer(session, msg.type === 'GET_PROGRESS' ? '/progress' : '/progress/report', {
+      sinceCursor: msg.sinceCursor, args: msg.args,
+      context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: crypto.randomUUID() } });
+    await tabContext(sender, msg.context);
+    return result;
+  }
   if (msg.type === 'GET_SKILLS') return session.skills ? callServer(session, '/skills') : { ok: false, error: 'Restart server terbaru untuk skills lokal.' };
   if (msg.type === 'GET_HISTORY') return { ok: true, history: (await getStore()).histories[scope(state)] || { seen: [], logs: [], notes: '', logEpoch: 0 } };
   if (msg.type === 'SAVE_HISTORY') {
@@ -181,6 +201,8 @@ async function handle(msg, sender) {
         if (entry?.call?.id && !merged.has(entry.call.id)) merged.set(entry.call.id, entry);
       }
       store.histories[key] = { seen: [...seen].slice(-500), logs: [...merged.values()].slice(0, 40), logEpoch,
+        ...(old.deliveryDiagnostic ? { deliveryDiagnostic: ZT.cleanDeliveryDiagnostic(old.deliveryDiagnostic) } : {}),
+        ...(msg.progressCursor ? { progressCursor: msg.progressCursor } : {}),
         notes: String(msg.notes ?? old.notes ?? '').slice(0, 4000), updated: Date.now() };
       while (JSON.stringify(store.histories[key]).length > 350000 && store.histories[key].logs.length) store.histories[key].logs.pop();
       const entries = Object.entries(store.histories).sort((a, b) => b[1].updated - a[1].updated);
@@ -208,7 +230,7 @@ async function handle(msg, sender) {
     // Recheck after async storage/network boundaries before dispatch.
     await tabContext(sender, msg.context);
     const route = msg.type === 'PREVIEW_TOOL' ? '/preview' : '/execute';
-    const body = { tool: call.tool, args: call.args, isAuto: Boolean(msg.isAuto), approvalId: msg.approvalId,
+    const body = { tool: call.tool, args: call.args, progressCursor: msg.progressCursor, isAuto: Boolean(msg.isAuto), approvalId: msg.approvalId,
       context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: call.id } };
     let result = await callServer(session, route, body), recoverExisting = route === '/execute';
     for (let attempt = 0; result.transportError && attempt < 3; attempt++) {

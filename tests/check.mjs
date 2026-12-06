@@ -20,7 +20,10 @@ for (const file of [...manifest.content_scripts.flatMap(s => [...s.js, ...(s.css
   ...Object.values(manifest.icons || {}), ...Object.values(manifest.action.default_icon || {})]) {
   if (!fs.existsSync(path.join(root, 'extension', file))) throw new Error(`Missing manifest file: ${file}`);
 }
+const commonJs = fs.readFileSync(path.join(root, 'extension/providers/common.js'), 'utf8');
+const buildMatch = /BUILD_VERSION\s*=.*\|\|\s*'([^']+)'/.exec(commonJs);
+if (!buildMatch || buildMatch[1] !== manifest.version) throw new Error(`common.js fallback version (${buildMatch?.[1]}) != manifest.version (${manifest.version})`);
 const bash = spawnSync('bash', ['-n', path.join(root, 'zt-bridge.sh')], { encoding: 'utf8' });
 if (bash.error?.code === 'ENOENT' && process.platform === 'win32') console.log('Bash not installed: manager syntax check skipped on Windows.');
 else if (bash.status !== 0) throw new Error(bash.stderr || 'Bash syntax check failed.');
-console.log(`Syntax OK: ${checked} JS modules, manifest references, Bash manager.`);
+console.log(`Syntax OK: ${checked} JS modules, manifest references, version ${manifest.version}, Bash manager.`);

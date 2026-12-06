@@ -81,8 +81,9 @@ The JSON envelope remains `__agent_bridge__: "v1"`; the server transport/identit
 | --- | --- |
 | `list_files` | `dir`, `depth` 1–4, `limit` (default 50, max 250), `offset` (default 0) |
 | `read_file` | `filePath`, optional `startLine`/`endLine`, `numbered` (default false); default 250, maximum 400 lines; file ≤512 KB; returns full-file SHA256 |
-| `search_text` | `query` (at least two characters), `dir`, `limit` (default 20, max 100), `offset` (default 0); skips binary/large files and ignored directories |
-| `patch_file` | `filePath`, unique nonempty `oldText`, `newText`, required `expectedHash` from `read_file` |
+| `read_files` | `files` (1–10 items of `{ filePath, startLine?, endLine?, numbered?, knownHash? }`); bounded to 12,500 chars with `nextIndex` continuation |
+| `search_text` | `query` (at least two characters), `dir`, optional `extensions` (1–20), `caseSensitive` (default false), `limit` (default 20, max 100), `offset` (default 0); skips binary/large files and ignored directories |
+| `patch_file` | `filePath`, unique nonempty `oldText` + `newText` or `edits` (`[{ oldText, newText }]`, 1–20 non-overlapping hunks), required `expectedHash` from `read_file` |
 | `write_file` | `filePath`, `content`, required `expectedHash` (current file SHA256, or `"missing"` for a new file); UTF-8 result ≤1 MB |
 | `run_command` | `command`, string-array `args`; allowed by selected toolchains; routine tasks may be automatic with explicit permission |
 
@@ -110,7 +111,7 @@ Each tab binding starts in **Manual**. Switching workspace or reconnecting a new
 - **Auto-Insert** requires an empty ready editor and also applies to results/errors after manual approval. **Auto-Send** implies insertion, verifies the full draft and clicks once. An uncertain click is never retried automatically.
 - **Jeda / Lanjutkan** pauses or resumes this tab. Resume delivers completed work first. A manual receipt can resolve a delivery pause; an explicit manual/repeated-failure pause stays paused. **Off** disables all four automatic controls, including draft insertion.
 
-Existing response history is manual-only after mounting, navigation, or rebind. Automatic processing is armed by a trusted manual send, or by the next send in an already active automatic loop. A call must be in the latest new assistant response after a newly observed user turn, the provider must appear idle, and JSON must remain unchanged for at least 1.2 seconds. A provider's undetected streaming state can still defeat a DOM-based heuristic: use manual approval when unsure.
+Active pending requests follow the current permissions, including requests already displayed when automation is enabled. No additional trusted-send or per-request turn permission is required. Assistant requests superseded by a newer user task are excluded from admission; acknowledged IDs remain deduplicated. The provider must appear idle and JSON must remain unchanged for at least 1.2 seconds. A provider's undetected streaming state can still defeat a DOM-based heuristic: use manual approval when unsure.
 
 Pause/Off and navigation cannot undo operations that have already been dispatched. They prevent subsequent automatic steps and insertion into a changed context.
 
@@ -162,11 +163,12 @@ Restart preserves the session's workspace, port, and Docker selection, creates a
 ```bash
 node tests/check.mjs
 node --test tests/*.test.mjs
+node tests/run-browser-tests.mjs
 node tests/serve-fixtures.mjs
 # Open http://127.0.0.1:43199/tests/browser-tests.html
 ```
 
-See [architecture](docs/ARCHITECTURE.md) and the [testing / provider acceptance checklist](docs/TESTING.md). Runtime dependencies remain Node built-ins and browser APIs.
+Server CLI also accepts `--command-timeout <MS>` (100–300000, default 30000) and runs a Docker image preflight check when `--docker` is specified. See [architecture](docs/ARCHITECTURE.md) and the [testing / provider acceptance checklist](docs/TESTING.md). Runtime dependencies remain Node built-ins and browser APIs.
 
 ### Compact read rechecks
 
@@ -176,7 +178,7 @@ Run `node tests/measure-payloads.mjs` for the deterministic local benchmark. Rec
 
 ### Routine command automation (2.3)
 
-After upgrading, restart the server, reload the extension and provider tab, then choose **Baca + edit** again (or enable **Jalankan perintah rutin otomatis** under custom automation). Existing policies do not gain command permission silently. Enable the needed toolchain under **Akses perintah**; this remains separate from automation permission. Newly emitted requests can then execute/send without another click: `npm run build/test/lint/typecheck/check`, `pytest`, `go build/test/vet`, and Gradle `build/test/check/assemble/lint` variants with the supported flags. Already displayed history stays manual.
+After upgrading, restart the server, reload the extension and provider tab, then choose **Baca + edit** again (or enable **Jalankan perintah rutin otomatis** under custom automation). Existing policies do not gain command permission silently. Enable the needed toolchain under **Akses perintah**; this remains separate from automation permission. Newly emitted requests can then execute/send without another click: `npm run build/test/lint/typecheck/check`, `pytest`, `go build/test/vet`, and Gradle `build/test/check/assemble/lint` variants with the supported flags. Already pending active requests follow the granted permission immediately.
 
 These tasks execute trusted project code; task names are a workflow classification, not a sandbox. Worker policy and chain checks apply again before dispatch, and the server independently rejects automatic commands classified as manual. Existing hash checks, pause/off, step budgets, and repeated-failure stops remain active. Local Git add/commit can run automatically with both Auto-Tasks and Git Write; Git rm remains manual. Push and OS rm remain blocked.
 
@@ -192,7 +194,7 @@ Enable **Izinkan perubahan Git lokal** and select **Baca + edit** (or enable Aut
 
 ### Invalid request recovery (2.5.1)
 
-Once an assistant code block is stable and generation is idle, malformed bridge JSON appears as **Format request tidak valid**. Raw control characters include a line/column diagnostic; invalid syntax or envelopes receive a short explanation without quoting the payload. No malformed request is repaired or executed. Newly observed responses in an armed loop can send compact BRIDGE_ERROR feedback when Auto-Send is enabled, at most twice consecutively. A successful tool execution or a new trusted manual send resets this allowance. Existing history and manual mode require **Minta AI memperbaiki** then a manual send. Normal draft protection, pause/off and delivery recovery still apply.
+Once an assistant code block is stable and generation is idle, malformed bridge JSON appears as **Format request tidak valid**. Raw control characters include a line/column diagnostic; invalid syntax or envelopes receive a short explanation without quoting the payload. No malformed request is repaired or executed. Active requests can send compact BRIDGE_ERROR feedback when Auto-Send is enabled, at most twice consecutively; pending feedback also follows the current permission. A successful tool execution or a new trusted manual send resets this allowance. Manual mode offers **Minta AI memperbaiki** then a manual send. Normal draft protection, pause/off and delivery recovery still apply.
 
 ### Shared local skills (2.6)
 
@@ -213,3 +215,38 @@ Format/location references: [Agent Skills specification](https://agentskills.io/
 Editor readiness now checks visibility, disabled/read-only state, inert containers and editability; hidden streaming markers do not hold the loop busy. Unaccepted input and delayed provider commits wait/recover automatically. A completed paste is verified before sending, including when the provider replaces its composer. If that replacement loses the draft before dispatch, the stored result is reinserted without executing the tool again. A consumed asynchronous paste does not trigger a second insertion fallback.
 
 Temporary editor/send readiness waits no longer require Resume after 60 seconds. Retry backoff remains bounded at eight seconds, with a wake-up when returning to the tab. Existing user drafts wait untouched; partial/changed drafts still require checking. A matching new user message confirms send acceptance; an empty/replaced editor alone does not. A dispatched click is never automatically repeated. This recovers transient composer changes within the current page; it does not yet restore pending delivery across a full page reload or synchronize work context across providers.
+
+### Shared workspace progress (2.7)
+
+Progress is now shared by workspace across Gemini, ChatGPT and Claude chats. The server records file/command attempts and outcomes with a durable revision; goal, decisions and next steps are stored separately as an AI-reported checkpoint. In **Baca + edit**, settled final assistant prose is checkpointed automatically (bounded to 1,800 characters), while native tool-call blocks and responses to a synchronization message are excluded. Models can maintain a structured checkpoint with `update_progress`.
+
+When a bound chat resumes, gains focus, or prepares a tool request, the bridge checks for newer progress. Visible idle chats also check every ten seconds. Foreign changes create one **Progres terbaru siap** activity with a compact `WORKSPACE_SYNC` message. Existing automatic insert/send permissions apply, including draft protection and delivery recovery. The first sync also includes the current tool protocol if that chat has not received it. After successful delivery, only later revisions need synchronizing. Manual mode offers **Sinkronkan konteks**, then the user sends the draft. No new popup controls are required.
+
+Pending requests based on older context are discarded and logged as context-stale; the model must evaluate current progress and emit a new ID. The server independently checks the acknowledged workspace cursor before file mutations and non-read commands, inside its serialized queue. Two providers using the same old revision cannot both mutate the workspace. This is optimistic coordination, not a permanent active-provider lock: a different chat can continue after synchronizing the latest revision.
+
+`read_progress` accepts optional `sinceCursor` (`{epoch,revision}`). `update_progress` accepts `baseCursor`, `summary` (max 1,800), optional `goal` (max 500), `decisions` and `next` (up to eight strings of max 240 characters). Updates use compare-and-set; stale summaries cannot overwrite newer ones. Handoff reads the latest server checkpoint and facts, ahead of the source chat's older local notes. Handoff remains bounded to 6,200 characters and points the model to `read_progress` for details.
+
+The journal lives at `~/.local/state/zero-trust-bridge/<workspaceId>.json` on the server machine, outside Git, with a companion owner lock. Only one live bridge server owns a workspace journal; bind all provider tabs to that server. On restart, unfinished operations become **uncertain**, never assumed completed or automatically replayed. Forgetting extension connections/history does not delete this journal. Only operations through this bridge and captured/explicit reports are tracked; direct external edits still need file/Git verification. Context synchronization provides new information to the model; it cannot rewrite the provider's native chat history or guarantee model compliance.
+
+Upgrade: restart the server, reload the extension/provider tabs, reconnect the same workspace, and select the desired automation mode. Existing conversations with older protocol instructions can use the updated Prompt; newly synchronized chats receive protocol bootstrap automatically. For full automatic synchronization, enable automatic insertion and sending. Read-only automatic mode can receive progress, but automatic prose checkpoint publishing follows Auto-Edit.
+
+
+### Automatic delivery receipts (2.7.1)
+
+Sent results move to Riwayat when the matching user-message receipt appears, including flattened/wrapped protocol headers, reused user nodes and detached assistant elements. If confirmation takes longer than six seconds, the bridge keeps checking without another click or approval; it never automatically repeats the send or tool execution. Once confirmed, queued permitted reads, edits and routine commands continue. Pending cards distinguish automatic queues, receipt waits, paused work and requests requiring a permission that has not been granted. A missing receipt alone is not treated as a missing permission.
+
+
+### Permission-driven automation (2.7.2)
+
+The per-request `allowAuto` flag has been removed. Active requests use the currently granted read/edit/task/Git/toolchain permissions directly, whether permission was granted before or after the request appeared. No extra Send, Resume or Run click is required to activate a turn. Manual/Off, actual permission restrictions, explicit pauses, execution uncertainty and duplicate-ID protection remain effective. Older requests superseded by a new user task are excluded rather than presented as a second approval category. Tool-result messages continue the same task; they do not invalidate other pending requests from that task.
+
+
+### Native editor line boundaries (2.7.3)
+
+Rich-editor text extraction now preserves the line boundary between a bare text node and a following paragraph/div. Native browser `insertText` can produce that mixed structure for multiline tool results. Previously, the adapter joined the first two lines when reading the draft, falsely reporting a mismatch even though insertion was complete. The fix keeps exact full-text verification; it does not ignore missing text, collapse whitespace, overwrite user edits or bypass send confirmation. A provider-retained draft that exactly matches the completed result can also be adopted after reload without appending another copy or requiring manual clearing.
+
+### Gemini plain-text insertion and diagnostics (2.7.4)
+
+Gemini now tries native plain-text insertion before its clipboard handler. Paste is a fallback only when the native attempt leaves the same editor untouched. A consumed or partial attempt is verified without inserting again. Verification accepts an exact complete match from either the DOM text reader or the editor's rendered text, preserving internal whitespace and requiring the existing stable-match window before sending.
+
+If verification still fails, the preserved draft shows a compact `ZT-DRAFT` code. Structural diagnostics record lengths, line counts, mismatch position, character categories and element counts, without file contents, paths, HTML or credentials. They remain in the existing diagnostics panel and scoped extension history; an authenticated local server also accepts them into its audit log. Older servers fall back to local storage without blocking delivery. Reload the extension and provider tab for the insertion change; restart the server only to enable the new audit endpoint. This changes the insertion pipeline, but real Gemini acceptance still requires a live check.

@@ -1,17 +1,27 @@
 (async () => {
   const results = [], output = document.getElementById('results');
   let passed = 0, failed = 0;
+  const recoveryOnly = new URL(location.href).searchParams.get('section') === 'recovery';
   const assert = (value, message) => { if (!value) throw new Error(message); };
   async function check(name, fn) {
+    if (recoveryOnly && !/repeated patch failures|unconfirmed send|manual pause persists|already submitted legacy|navigation cancels/.test(name)) return;
     try { await fn(); results.push(`PASS ${name}`); passed++; }
     catch (err) { results.push(`FAIL ${name}: ${err.message}`); failed++; }
     output.textContent = `${passed} passed, ${failed} failed\n${results.join('\n')}`;
   }
-  for (const provider of ['gemini', 'chatgpt', 'claude']) {
+  const selected = new URL(location.href).searchParams.get('provider');
+  for (const provider of ['gemini', 'chatgpt', 'claude'].filter(provider => !selected || provider === selected)) {
     const frame = document.createElement('iframe'); frame.title = `${provider} fixture`;
     const loaded = new Promise(resolve => frame.addEventListener('load', resolve, { once: true }));
     frame.src = `fixtures/${provider}.html`; document.getElementById('frames').append(frame); await loaded;
     const w = frame.contentWindow, doc = frame.contentDocument, adapter = w.ZT.adapters[provider]();
+    if (recoveryOnly) {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && !w.fixture.view?.queue.items.has('fixture_read')) await new Promise(resolve => setTimeout(resolve, 50));
+      w.fixture.actions.clear('pending'); w.fixture.actions.clear('logs');
+      w.fixture.setPolicy({ autoRead: true, autoEdit: true, autoInsert: true, autoSend: true });
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
     await check(`${provider}: assistant-only scan excludes user JSON and nested duplicates`, () => {
       assert(adapter.responseNodes().length === 1, 'response selection');
       assert(adapter.blocks().length === 1, 'must scan one assistant block');
@@ -46,7 +56,9 @@
       assert(!(await adapter.send('cancel test', () => true)).ok, 'cancel ignored'); assert(w.fixture.sends === before, 'clicked on cancellation');
       const editor = adapter.editor(); if (editor.tagName === 'TEXTAREA') editor.value = ''; else editor.textContent = '';
     });
-    await check(`${provider}: bridge mounts closed UI and never auto-runs history`, async () => {
+    await check(`${provider}: manual mode mounts closed UI and queues the current request without executing`, async () => {
+      w.fixture.actions.clear('pending'); w.fixture.actions.clear('logs');
+      w.fixture.addAssistant({ id: 'fixture_controller', tool: 'read_file', args: { filePath: 'README.md' } });
       await new Promise(resolve => setTimeout(resolve, 1800));
       assert(w.fixture.executions === 0, 'history executed without approval');
       const host = [...doc.documentElement.children].find(el => el.style.position === 'fixed');
@@ -54,7 +66,7 @@
       assert(w.fixture.view.queue.items.size === 1, 'settled assistant call must be queued');
     });
     await check(`${provider}: panel preserves expanded details, scroll and keyboard focus on refresh`, () => {
-      const shadow = w.fixture.shadow, item = w.fixture.view.queue.items.get('fixture_read'), original = item.call.args;
+      const shadow = w.fixture.shadow, item = w.fixture.view.queue.items.get('fixture_controller'), original = item.call.args;
       try {
         item.call.args = { ...original, displayFixture: Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`line${i}`, 'visual regression fixture'])) };
         w.fixture.actions.refresh();
@@ -77,16 +89,31 @@
       await new Promise(resolve => setTimeout(resolve, 20)); assert(w.fixture.executions === before, 'synthetic click executed');
     });
     await check(`${provider}: controller executes, inserts full result and retains log`, async () => {
-      const item = w.fixture.view.queue.items.get('fixture_read');
+      const item = w.fixture.view.queue.items.get('fixture_controller');
       await w.fixture.actions.run(item); assert(item.state === 'READY', 'result not ready');
       await w.fixture.actions.insert(item); assert(item.state === 'IN_DRAFT', 'draft must remain tracked until sent');
       assert((adapter.editor().value || adapter.editor().textContent).includes('fixture output'), 'missing result draft');
       const before = w.fixture.executions;
       await adapter.send(item.draft); await new Promise(resolve => setTimeout(resolve, 700));
-      assert(!w.fixture.view.queue.items.has('fixture_read'), 'manual send receipt did not complete queue');
+      assert(!w.fixture.view.queue.items.has('fixture_controller'), 'manual send receipt did not complete queue');
       assert(w.fixture.view.logs[0].status === 'SENT', 'manual send not logged');
       assert(w.fixture.shadow.getElementById('notice').textContent.includes('Terkirim'), 'delivery confirmation missing');
       assert(w.fixture.executions === before, 'delivery executed tool again');
+    });
+    await check(`${provider}: running badge shows elapsed seconds during longer execution`, async () => {
+      w.fixture.addAssistant({ id: 'fixture_elapsed', tool: 'read_file', args: { filePath: 'slow.js' } });
+      const queueDeadline = Date.now() + 3000;
+      while (Date.now() < queueDeadline && !w.fixture.view.queue.items.has('fixture_elapsed')) await new Promise(resolve => setTimeout(resolve, 50));
+      const item = w.fixture.view.queue.items.get('fixture_elapsed');
+      assert(item, 'elapsed item not queued');
+      w.fixture.setExecuteDelay(2200);
+      try {
+        const running = w.fixture.actions.run(item);
+        const deadline = Date.now() + 2600;
+        while (Date.now() < deadline && !/Menjalankan… \(\d+ dtk\)/.test(w.fixture.shadow.textContent)) await new Promise(resolve => setTimeout(resolve, 100));
+        assert(/Menjalankan… \(\d+ dtk\)/.test(w.fixture.shadow.textContent), 'elapsed running timer missing');
+        await running;
+      } finally { w.fixture.setExecuteDelay(0); w.fixture.actions.skip(item); }
     });
     await check(`${provider}: two results in one manual message both finish without replay`, async () => {
       const before = w.fixture.executions;
@@ -149,7 +176,8 @@
       for (const [i, [tool, args]] of [['list_skills', { query: 'review' }], ['read_skill', { skillId: 'skill-' + '1'.repeat(24) }]].entries()) {
         w.fixture.addUser('use relevant local skill');
         w.fixture.addAssistant({ id: `auto_skill_${i}`, tool, args });
-        await new Promise(resolve => setTimeout(resolve, 2600));
+        const deadline = Date.now() + 4500;
+        while (Date.now() < deadline && w.fixture.view.logs[0]?.call.id !== `auto_skill_${i}`) await new Promise(resolve => setTimeout(resolve, 50));
         assert(w.fixture.executions === before + i + 1 && w.fixture.sends === sent + i + 1, 'skill did not complete automatically');
         assert(w.fixture.view.logs[0].call.tool === tool, 'missing skill result');
       }
@@ -167,7 +195,7 @@
         assert(w.fixture.sends === sent + Math.min(i + 1, 2), 'feedback limit not respected');
       }
       const item = [...w.fixture.view.queue.items.values()].find(x => x.formatError);
-      assert(item && !item.formatAuto, 'third diagnostic missing');
+      assert(item && !item.formatFeedbackCounted, 'third diagnostic missing');
       assert(w.fixture.shadow.textContent.includes('Format request tidak valid'), 'no visible format error');
       assert(!item.formatted.includes('private'), 'feedback echoed payload');
       w.fixture.actions.skip(item);
@@ -182,20 +210,20 @@
       node.querySelector('code').textContent = node.querySelector('code').textContent.replace('\\n', '\n');
       await new Promise(resolve => setTimeout(resolve, 2000));
       const manual = [...w.fixture.view.queue.items.values()].find(x => x.formatError);
-      assert(manual && !manual.formatAuto && manual.state === 'ERROR', 'manual diagnostic auto-inserted');
+      assert(manual && !manual.formatFeedbackCounted && manual.state === 'ERROR', 'manual diagnostic auto-inserted');
       await w.fixture.actions.insert(manual);
       assert((await adapter.send(manual.draft)).ok, 'manual feedback send failed');
       await new Promise(resolve => setTimeout(resolve, 700));
       assert(!w.fixture.view.queue.items.has(manual.call.id), 'manual feedback stuck pending');
       w.fixture.setPolicy({ autoRead: true, autoEdit: true, autoTasks: true, autoInsert: true, autoSend: true });
     });
-    await check(`${provider}: delayed assistant history before the newest user turn stays manual`, async () => {
+    await check(`${provider}: superseded assistant history is not admitted as an active request`, async () => {
       const before = w.fixture.executions;
       w.fixture.addAssistant({ id: 'fixture_delayed', tool: 'list_files', args: {} });
       w.fixture.addUser('a newer user turn');
       await new Promise(resolve => setTimeout(resolve, 2200));
       assert(w.fixture.executions === before, 'old assistant history executed');
-      const item = w.fixture.view.queue.items.get('fixture_delayed'); assert(item && !item.allowAuto, 'old response should be manual'); w.fixture.actions.skip(item);
+      assert(!w.fixture.view.queue.items.has('fixture_delayed'), 'superseded request appeared as an approval card');
     });
     await check(`${provider}: existing draft waits without pausing or modifying user text`, async () => {
       const editor = adapter.editor(); if (editor.tagName === 'TEXTAREA') editor.value = 'user draft'; else editor.textContent = 'user draft';
@@ -212,6 +240,35 @@
       assert(!w.fixture.view.queue.items.has(item.call.id), 'ready result not delivered automatically');
       assert(w.fixture.executions === before, 'resume repeated execution');
     });
+    await check(`${provider}: partial provider updates verify automatically with clear status and one send`, async () => {
+      const editor = adapter.editor(), eventType = provider === 'gemini' ? 'input' : editor.tagName === 'TEXTAREA' ? 'input' : 'paste';
+      const before = w.fixture.executions, sends = w.fixture.sends, exec = doc.execCommand;
+      let inputs = 0, inserts = 0, handledNative = false;
+      const set = value => { if (editor.tagName === 'TEXTAREA') editor.value = value; else editor.textContent = value; };
+      if (provider === 'gemini') doc.execCommand = (...args) => { inserts++; return exec.apply(doc, args); };
+      const staged = event => {
+        if (provider === 'gemini') {
+          if (handledNative) return;
+          handledNative = true; inputs++;
+          queueMicrotask(() => { const value = adapter.userText(editor); set(value.slice(0, 12)); setTimeout(() => set(value), 900); });
+          return;
+        }
+        const value = event.clipboardData?.getData('text/plain') ?? event.data ?? editor.value ?? adapter.userText(editor);
+        inputs++; event.preventDefault(); event.stopImmediatePropagation(); set(value.slice(0, 12));
+        setTimeout(() => set(value), 900);
+      };
+      editor.addEventListener(eventType, staged, true);
+      try {
+        w.fixture.addUser('verify staged provider input');
+        w.fixture.addAssistant({ id: 'staged_delivery', tool: 'list_files', args: {} });
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline && !w.fixture.view.queue.items.get('staged_delivery')?.deliveryPhase) await new Promise(resolve => setTimeout(resolve, 50));
+        assert(w.fixture.shadow.textContent.includes('Memastikan hasil masuk…'), 'missing verifying status');
+        await new Promise(resolve => setTimeout(resolve, 1800));
+        assert(!w.fixture.view.auto.paused && !w.fixture.view.queue.items.has('staged_delivery'), 'intermediate draft paused automation');
+        assert(inputs === 1 && (provider !== 'gemini' || inserts === 1) && w.fixture.executions === before + 1 && w.fixture.sends === sends + 1, `delivery counts: inputs=${inputs}, inserts=${inserts}, executions=${w.fixture.executions - before}, sends=${w.fixture.sends - sends}`);
+      } finally { doc.execCommand = exec; editor.removeEventListener(eventType, staged, true); }
+    });
     await check(`${provider}: disabled send button recovers without replaying the tool or double send`, async () => {
       const send = doc.querySelector('[aria-label="Send message"]'); send.disabled = true;
       w.fixture.addAssistant({ id: 'wait_send', tool: 'list_files', args: {} });
@@ -227,8 +284,13 @@
       const before = w.fixture.executions, sent = w.fixture.sends;
       w.fixture.addUser('check remount recovery');
       w.fixture.addAssistant({ id: 'remount_delivery', tool: 'list_files', args: {} });
-      await new Promise(resolve => setTimeout(resolve, 2500));
-      const item = w.fixture.view.queue.items.get('remount_delivery'); assert(item?.result && item.state === 'IN_DRAFT', 'missing stored result');
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline && w.fixture.view.queue.items.get('remount_delivery')?.state !== 'IN_DRAFT') await new Promise(resolve => setTimeout(resolve, 50));
+      const item = w.fixture.view.queue.items.get('remount_delivery');
+      if (!item?.result || item.state !== 'IN_DRAFT') {
+        send.disabled = false;
+        throw new Error(`missing stored result: ${item?.state}; ${w.fixture.view.auto.reason || w.fixture.view.auto.waiting?.reason || 'no wait'}; inserting=${item?.inserting}`);
+      }
       w.fixture.replaceEditor(); send.disabled = false;
       await new Promise(resolve => setTimeout(resolve, 3300));
       assert(w.fixture.executions === before + 1 && w.fixture.sends === sent + 1, 'remount replayed tool or failed delivery');
@@ -271,7 +333,9 @@
       const sends = w.fixture.sends, executions = w.fixture.executions;
       for (let i = 0; i < 3; i++) {
         w.fixture.addAssistant({ id: `repeat_patch_${i}`, tool: 'patch_file', args: { filePath: 'retry.js', oldText: 'missing', newText: 'new', expectedHash: 'hash' } });
-        await new Promise(resolve => setTimeout(resolve, 2700));
+        const deadline = Date.now() + 5500;
+        while (Date.now() < deadline && !w.fixture.view.logs.some(log => log.call.id === `repeat_patch_${i}`)) await new Promise(resolve => setTimeout(resolve, 50));
+        assert(w.fixture.view.logs.some(log => log.call.id === `repeat_patch_${i}`), 'error feedback did not finish');
       }
       assert(w.fixture.sends === sends + 3 && w.fixture.executions === executions, 'errors were not delivered safely');
       assert(w.fixture.view.auto.paused && w.fixture.view.auto.pauseKind === 'repeated', 'repeated failure guard missing');
@@ -282,10 +346,12 @@
       const item = (await w.fixture.view.queue.add({ id: 'uncertain_send', tool: 'read_file', args: { filePath: 'demo.js' } }, w.fixture.state())).item;
       item.source = adapter.responseNodes().at(-1); w.fixture.setAcceptSend(false);
       const before = w.fixture.sends, executions = w.fixture.executions;
-      await w.fixture.actions.run(item); await new Promise(resolve => setTimeout(resolve, 7000));
-      assert(item.state === 'IN_DRAFT' && item.sendDispatched && w.fixture.view.auto.paused, 'uncertain send must remain tracked and paused');
+      await w.fixture.actions.run(item);
+      const receiptDeadline = Date.now() + 11000;
+      while (Date.now() < receiptDeadline && w.fixture.view.auto.waiting?.kind !== 'receipt') await new Promise(resolve => setTimeout(resolve, 50));
+      assert(item.state === 'IN_DRAFT' && item.sendDispatched && !w.fixture.view.auto.paused && w.fixture.view.auto.waiting?.kind === 'receipt', 'uncertain send must wait for evidence without another approval');
       assert(w.fixture.sends === before + 1, 'first send missing or repeated');
-      await w.fixture.actions.pause(); await new Promise(resolve => setTimeout(resolve, 500));
+      await w.fixture.actions.pause(); await w.fixture.actions.pause(); await new Promise(resolve => setTimeout(resolve, 500));
       assert(w.fixture.sends === before + 1 && w.fixture.executions === executions + 1, 'resume repeated uncertain send or execution');
       w.fixture.setAcceptSend(true); await adapter.send(item.draft); await new Promise(resolve => setTimeout(resolve, 700));
       assert(!w.fixture.view.queue.items.has('uncertain_send'), 'manual resolution did not complete');

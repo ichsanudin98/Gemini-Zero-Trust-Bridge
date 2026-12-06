@@ -61,9 +61,12 @@
   });
   await check('empty state opens connection form; connect hides it and clears token', async () => {
     const e = await frame('empty'); assert(e.$('connectPanel').open, 'empty connection form closed');
+    assert(e.$('connectPanel').compareDocumentPosition(e.$('advanced')) & 4, 'connectPanel must appear above advanced');
+    assert(!e.$('onboardingSteps').hidden && e.$('stepLimitGroup').hidden && e.$('savedSessionsGroup').hidden, 'irrelevant controls visible in empty state');
     e.$('token').value = 'b'.repeat(64); e.$('connectForm').dispatchEvent(new Event('submit', { cancelable: true })); await new Promise(resolve => setTimeout(resolve, 160));
     assert(!e.$('connectPanel').open && !e.$('token').value, 'connected form/token not cleared');
     assert(!e.$('workSection').hidden && e.w.ZT.policyMode(e.w.popupFixture.state.autoPolicy) === 'manual', 'connected mode missing');
+    assert(e.$('onboardingSteps').hidden && !e.$('stepLimitGroup').hidden && !e.$('savedSessionsGroup').hidden, 'connected advanced controls missing');
   });
   await check('connection failure preserves token and port for correction', async () => {
     const e = await frame('empty'); e.w.popupFixture.fail('Token tidak valid.'); e.$('token').value = 'dummy-token'; e.$('port').value = '43222';

@@ -16,8 +16,8 @@ test('manager isolates runtime, restarts with original Docker setting, exits on 
   const socket = net.createServer(); await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
   const port = socket.address().port; await new Promise(resolve => socket.close(resolve));
   const configFile = path.join(config, 'gemini-zt-bridge.conf');
-  const writeConfig = docker => fs.writeFileSync(configFile, `EXT_IDS=${'a'.repeat(32)}\nDEFAULT_WORKSPACE=${workspace}\nDEFAULT_PORT=${port}\nDEFAULT_DOCKER=${docker}\n`);
-  writeConfig('');
+  const writeConfig = (docker, timeout = '30000') => fs.writeFileSync(configFile, `EXT_IDS=${'a'.repeat(32)}\nDEFAULT_WORKSPACE=${workspace}\nDEFAULT_PORT=${port}\nDEFAULT_DOCKER=${docker}\nDEFAULT_TIMEOUT=${timeout}\n`);
+  writeConfig('', '45000');
   const script = fileURLToPath(new URL('../zt-bridge.sh', import.meta.url));
   const env = { ...process.env, XDG_CONFIG_HOME: config, ZT_BRIDGE_RUNTIME_DIR: runtime, ZT_BRIDGE_NO_CLIPBOARD: '1' };
   const command = (...args) => exec('bash', [script, ...args], { env, timeout: 15000 });
@@ -26,11 +26,13 @@ test('manager isolates runtime, restarts with original Docker setting, exits on 
     assert.match(started.stdout, new RegExp(`ztbridge:v1:${port}:[a-f0-9]{64}`));
     const logfile = path.join(runtime, 'sessions', `${port}.log`);
     assert.match(fs.readFileSync(logfile, 'utf8'), /Docker\s+: OFF/);
+    assert.match(fs.readFileSync(logfile, 'utf8'), /Timeout\s+: 45000 ms/);
     const before = /Token\s+: ([a-f0-9]+)/.exec(fs.readFileSync(logfile, 'utf8'))[1];
-    writeConfig('must-not-be-used:latest');
+    writeConfig('must-not-be-used:latest', '15000');
     await command('restart', String(port));
     const log = fs.readFileSync(logfile, 'utf8');
     assert.match(log, /Docker\s+: OFF/);
+    assert.match(log, /Timeout\s+: 45000 ms/);
     assert.notEqual(/Token\s+: ([a-f0-9]+)/.exec(log)[1], before);
     await command('stop', String(port));
     assert.equal(fs.existsSync(logfile), false);

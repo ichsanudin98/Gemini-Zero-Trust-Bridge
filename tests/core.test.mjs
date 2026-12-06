@@ -148,3 +148,52 @@ test('skills prompt is compact, excludes blocked skills, preserves manual-only m
   }
   assert.equal(z.promptWithSkills({ ok: false }), z.prompt);
 });
+
+test('shared progress summaries distinguish facts and reports, include cursor and fit Handoff budgets', () => {
+  const z = core();
+  const snapshot = { cursor: { epoch: 'epoch', revision: 10 }, checkpoint: { summary: 'Completed migration', goal: 'Feature', author: { provider: 'chatgpt' }, decisions: ['Keep API'], next: ['Test'] }, events: [{ author: { provider: 'chatgpt' }, status: 'ok', tool: 'write_file', target: 'new.ts', fileHash: 'a'.repeat(64) }] };
+  assert.match(z.progressText(snapshot), /laporan/); assert.match(z.progressText(snapshot), /new.ts/); assert.match(z.progressText(snapshot), /revisi 10/);
+  assert(z.handoff({ provider: 'Gemini', workspace: 'demo', progress: snapshot, notes: 'n'.repeat(4000), logs: [], turns: [] }).length <= 6200);
+  const call = { __agent_bridge__: 'v1', id: 'progress', tool: 'update_progress', args: {} }; assert(z.parseCall(JSON.stringify(call)));
+  assert(z.autoEligible(call, z.modePolicy('edit'))); assert(!z.autoEligible(call, z.modePolicy('read')));
+});
+
+test('workspace sync receipts are anchored and distinct from tool results', () => {
+  const z = core();
+  const text = '[WORKSPACE_SYNC id="bridge-sync-epoch-2" revision="2"]\ncontext';
+  assert.equal(z.syncReceipt(text).revision, '2'); assert.equal(z.resultReceipt(text), null);
+  assert.equal(z.syncReceipt('Quoted example: ' + text), null);
+});
+
+
+test('delivery receipt matching tolerates rendered line wrapping but rejects unrelated messages', () => {
+  const z = core(), expected = '[TOOL_RESULT id="receipt-1" tool="read_file" status="OK"]\nfull output';
+  for (const actual of ['[TOOL_RESULT id="receipt-1" tool="read_file" status="OK"]full output', '[TOOL_RESULT\nid="receipt-1"\ntool="read_file" status="OK"] rendered body']) assert(z.matchesDelivery(actual, expected));
+  for (const actual of ['Example: ' + expected, '[TOOL_RESULT id="receipt-2" status="OK"]body', '[TOOL_RESULT id="receipt-1" status="ERROR"]body', '[TOOL_RESULT id="receipt-1" tool="write_file" status="OK"]body', '[TOOL_RESULT id="receipt-1" status="OK" extra="x"]body']) assert(!z.matchesDelivery(actual, expected));
+  assert(z.matchesDelivery('[BRIDGE_ERROR id="bridge-format-a" type="invalid_request"]flattened', '[BRIDGE_ERROR id="bridge-format-a" type="invalid_request"]\noriginal'));
+  assert(z.matchesDelivery('[WORKSPACE_SYNC id="sync-1" revision="3"]flattened', '[WORKSPACE_SYNC id="sync-1" revision="3"]\noriginal'));
+  assert(!z.matchesDelivery('[WORKSPACE_SYNC id="sync-1" revision="2"]body', '[WORKSPACE_SYNC id="sync-1" revision="3"]\nbody'));
+});
+
+
+test('delivery diagnostic whitelist never retains file text, HTML, paths or arbitrary fields', () => {
+  const z = core(), data = z.cleanDeliveryDiagnostic({ build: '2.7.4', strategy: 'native', outcome: 'mismatch', expectedLength: 12, actualLength: 9,
+    mismatch: 3, expectedKind: 'newline', actualKind: 'text', renderedMatch: false, text: 'private-value', html: '<p>private-value</p>', token: 'private-token', filePath: '/private/file', huge: 5000000 });
+  assert.equal(data.strategy, 'native'); assert.equal(data.mismatch, 3); assert.equal(data.expectedKind, 'newline');
+  assert.doesNotMatch(JSON.stringify(data), /private|html|filePath|token|huge/);
+});
+
+test('protocol documents and parses multi-hunk patch_file, read_files and filtered search_text', () => {
+  const z = core();
+  assert.match(z.prompt, /extensions\?,caseSensitive\?/);
+  assert.match(z.prompt, /edits\?/);
+  assert.match(z.prompt, /read_files:/);
+  const patch = z.parseCall(JSON.stringify({ __agent_bridge__: 'v1', id: 'p1', tool: 'patch_file', args: { filePath: 'a.js', edits: [{ oldText: 'a', newText: 'b' }], expectedHash: 'h' } }));
+  const search = z.parseCall(JSON.stringify({ __agent_bridge__: 'v1', id: 's1', tool: 'search_text', args: { query: 'foo', extensions: ['js'], caseSensitive: true } }));
+  const batch = z.parseCall(JSON.stringify({ __agent_bridge__: 'v1', id: 'r1', tool: 'read_files', args: { files: [{ filePath: 'a.js' }, { filePath: 'b.js' }] } }));
+  assert.equal(patch.args.edits.length, 1);
+  assert.equal(search.args.caseSensitive, true);
+  assert.equal(z.autoEligible(batch, z.modePolicy('read')), true);
+  assert.equal(z.autoEligible(batch, z.modePolicy('manual')), false);
+  assert.equal(z.target(batch), 'a.js, b.js');
+});

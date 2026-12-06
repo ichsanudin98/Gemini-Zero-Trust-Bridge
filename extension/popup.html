@@ -62,29 +62,15 @@
     <span id="accessBadge" class="saved" role="status"></span>
   </details>
 
-  <details id="advanced">
-    <summary><svg class="setting-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 4v6m8 4v6"/></svg><span class="grow">Pengaturan lanjutan</span></summary>
-    <label for="maxSteps">Batas langkah otomatis</label>
-    <select id="maxSteps">
-      <option value="0">Tanpa batas langkah</option><option value="3">3 langkah</option><option value="5">5 langkah</option><option value="10">10 langkah</option><option value="20">20 langkah</option><option value="30">30 langkah</option>
-    </select>
-    <p class="hint">Tetap berhenti jika pengiriman belum pasti, konteks berubah, atau kegagalan berulang tanpa kemajuan. Jeda/Off tersedia di panel chat.</p>
-    <p id="policyInfo" class="hint break"></p>
-    <button id="copyId" class="subtle">Salin ID ekstensi</button>
-    <div class="divider">
-      <label for="forgetSession">Koneksi tersimpan di sesi browser</label>
-      <select id="forgetSession"></select>
-      <div class="row actions"><button id="forget" class="text-button danger">Lupakan koneksi</button><button id="wipeAll" class="text-button danger">Lupakan semua</button></div>
-      <p class="hint">Menghapus koneksi dan riwayat sesi, tanpa menghapus file atau menghentikan server.</p>
-    </div>
-  </details>
-
   <details id="connectPanel">
     <summary id="connectLabel">Hubungkan workspace</summary>
     <form id="connectForm" novalidate>
-      <p class="hint">Jalankan ztbridge, salin kode koneksi dari terminal, lalu tempel di sini.</p>
+      <div id="onboardingSteps" class="onboarding-box">
+        <p class="hint"><strong>Setup pertama kali?</strong> Salin ID ekstensi untuk memulai server lokal, lalu tempel kode koneksi di bawah.</p>
+        <button id="copyIdInline" type="button" class="subtle">Salin ID ekstensi</button>
+      </div>
       <label for="connectionCode">Kode koneksi</label>
-      <input id="connectionCode" type="password" autocomplete="off" spellcheck="false" placeholder="Tempel kode koneksi dari terminal">
+      <input id="connectionCode" type="password" autocomplete="off" spellcheck="false" placeholder="Tempel ztbridge:v1:... dari terminal">
       <p id="connectionHint" class="hint">Port dan token dibaca otomatis. Token hanya disimpan selama sesi browser.</p>
       <details id="manualConnection"><summary>Masukkan port dan token terpisah</summary>
       <div class="row">
@@ -94,6 +80,25 @@
       </details>
       <button id="connect" class="primary" type="submit">Hubungkan</button>
     </form>
+  </details>
+
+  <details id="advanced">
+    <summary><svg class="setting-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 4v6m8 4v6"/></svg><span class="grow">Pengaturan lanjutan</span></summary>
+    <div id="stepLimitGroup">
+      <label for="maxSteps">Batas langkah otomatis</label>
+      <select id="maxSteps">
+        <option value="0">Tanpa batas langkah</option><option value="3">3 langkah</option><option value="5">5 langkah</option><option value="10">10 langkah</option><option value="20">20 langkah</option><option value="30">30 langkah</option>
+      </select>
+      <p class="hint">Tetap berhenti jika pengiriman belum pasti, konteks berubah, atau kegagalan berulang tanpa kemajuan. Jeda/Off tersedia di panel chat.</p>
+      <p id="policyInfo" class="hint break"></p>
+    </div>
+    <button id="copyId" type="button" class="subtle">Salin ID ekstensi</button>
+    <div id="savedSessionsGroup" class="divider">
+      <label for="forgetSession">Koneksi tersimpan di sesi browser</label>
+      <select id="forgetSession"></select>
+      <div class="row actions"><button id="forget" type="button" class="text-button danger">Lupakan koneksi</button><button id="wipeAll" type="button" class="text-button danger">Lupakan semua</button></div>
+      <p class="hint">Menghapus koneksi dan riwayat sesi, tanpa menghapus file atau menghentikan server.</p>
+    </div>
   </details>
   <script src="providers/registry.js"></script>
   <script src="core/connection.js"></script>

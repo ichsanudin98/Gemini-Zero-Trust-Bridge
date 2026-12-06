@@ -16,7 +16,7 @@ async function fixture(t, options = {}) {
   fs.writeFileSync(path.join(temp, 'outside', 'marker.txt'), 'outside dummy');
   fs.symlinkSync(path.join(temp, 'outside'), path.join(root, 'escape'));
   fs.symlinkSync(path.join(temp, 'outside', 'missing'), path.join(root, 'dangling'));
-  const bridge = createBridge({ workspacePath: root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, ...options });
+  const bridge = createBridge({ workspacePath: root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, progressDirectory: path.join(temp, 'state'), ...options });
   const { port } = await bridge.listen();
   t.after(async () => { bridge.server.closeAllConnections(); await new Promise(resolve => bridge.server.close(resolve)); fs.rmSync(temp, { recursive: true, force: true }); });
   let id = 0;
@@ -30,7 +30,7 @@ async function fixture(t, options = {}) {
       request.on('error', reject); request.end(JSON.stringify(body));
     });
   }
-  const call = (tool, args, requestId = `test_${++id}`) => ({ tool, args, context: { workspaceId: bridge.status().workspaceId,
+  const call = (tool, args, requestId = `test_${++id}`) => ({ tool, args, progressCursor: bridge.status().progressCursor, context: { workspaceId: bridge.status().workspaceId,
     serverId: bridge.status().serverId, provider: 'gemini', conversationId: '/app/test', requestId } });
   const execute = (tool, args) => post('/execute', call(tool, args));
   const git = (...args) => { const r = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
@@ -247,4 +247,98 @@ test('skills HTTP discovery and reading work across providers with auth, no gene
   }
   assert.equal((await g.execute('read_file', { filePath: path.join(skill, 'SKILL.md') })).ok, false);
   assert.equal((await g.execute('read_skill', { skillId: catalog.skills[0].id, path: '../../../sample.txt' })).ok, false);
+});
+
+test('Gemini to ChatGPT to Gemini shares durable progress and refuses stale actions before execution', async t => {
+  const f = await fixture(t), cursorA = f.bridge.status().progressCursor;
+  const saved = f.call('write_file', { filePath: 'from-chatgpt.txt', content: 'new work', expectedHash: 'missing' }); saved.context.provider = 'chatgpt'; saved.context.conversationId = '/c/b';
+  const preview = await f.post('/preview', saved);
+  const done = await f.post('/execute', { ...saved, approvalId: preview.approvalId }); assert(done.ok); assert(done.progressCursor.revision > cursorA.revision);
+  const stale = f.call('run_command', { command: 'npm', args: ['run', 'build'] }); stale.progressCursor = cursorA;
+  const blocked = await f.post('/execute', stale); assert(blocked.needsSync); assert.equal(blocked.progress.events[0].author.provider, 'chatgpt');
+  const context = f.call('read_progress', {}).context;
+  const delta = await f.post('/progress', { context, sinceCursor: cursorA }); assert(delta.foreign); assert.match(JSON.stringify(delta.events), /from-chatgpt.txt/);
+  const report = await f.post('/progress/report', { context: saved.context, args: { baseCursor: done.progressCursor, summary: 'Implemented file; next validate.', next: ['Run checks'] } }); assert(report.ok);
+  const staleReport = await f.post('/progress/report', { context, args: { baseCursor: cursorA, summary: 'Old plan' } }); assert(staleReport.needsSync);
+  assert.equal((await f.post('/progress', { context, sinceCursor: report.progressCursor })).changed, false);
+  assert.equal((await f.post('/progress', { context }, { Authorization: 'Bearer bad' })).status, 401);
+  const wrong = { ...context, workspaceId: 'other' }; assert.equal((await f.post('/progress', { context: wrong })).ok, false);
+});
+
+test('concurrent providers cannot apply two mutations from the same stale workspace cursor', async t => {
+  const f = await fixture(t), cursor = f.bridge.status().progressCursor;
+  const a = f.call('write_file', { filePath: 'parallel-a.txt', content: 'a', expectedHash: 'missing' });
+  const b = f.call('write_file', { filePath: 'parallel-b.txt', content: 'b', expectedHash: 'missing' }); b.context.provider = 'chatgpt';
+  a.progressCursor = cursor; b.progressCursor = cursor;
+  const pa = await f.post('/preview', a), pb = await f.post('/preview', b);
+  const results = await Promise.all([f.post('/execute', { ...a, approvalId: pa.approvalId }), f.post('/execute', { ...b, approvalId: pb.approvalId })]);
+  assert.equal(results.filter(result => result.ok).length, 1); assert.equal(results.filter(result => result.needsSync).length, 1);
+  assert.equal(['parallel-a.txt', 'parallel-b.txt'].filter(file => fs.existsSync(path.join(f.root, file))).length, 1);
+});
+
+
+test('delivery diagnostics use authenticated context and log only structural metadata', async t => {
+  const logs = [], f = await fixture(t, { log: line => logs.push(line) });
+  const body = { context: f.call('read_progress', {}).context, diagnostic: { build: '2.7.4', strategy: 'native', outcome: 'mismatch', expectedLength: 100, actualLength: 99,
+    mismatch: 10, actualKind: 'nbsp', text: 'PRIVATE_CONTENT', token: 'PRIVATE_TOKEN', html: '<p>PRIVATE_CONTENT</p>' } };
+  assert.equal((await f.post('/diagnostics/delivery', body, { Authorization: 'Bearer wrong' })).status, 401);
+  assert.equal((await f.post('/diagnostics/delivery', { ...body, context: { ...body.context, workspaceId: 'other' } })).ok, false);
+  assert.equal((await f.post('/diagnostics/delivery', body)).ok, true);
+  assert.match(logs.join('\n'), /DELIVERY_DIAGNOSTIC/); assert.match(logs.join('\n'), /"strategy":"native"/);
+  assert.doesNotMatch(logs.join('\n'), /PRIVATE_CONTENT|PRIVATE_TOKEN|<p>/);
+});
+
+test('multi-hunk patch_file applies non-overlapping edits and produces separate unified diff hunks', async t => {
+  const f = await fixture(t);
+  const lines = Array.from({ length: 30 }, (_, i) => `line ${String(i + 1).padStart(2, '0')}`);
+  fs.writeFileSync(path.join(f.root, 'multi.txt'), lines.join('\n'));
+  const fileHash = hash(lines.join('\n'));
+  const badMix = f.call('patch_file', { filePath: 'multi.txt', oldText: 'line 02', newText: 'x', edits: [{ oldText: 'line 02', newText: 'x' }], expectedHash: fileHash });
+  assert.equal((await f.post('/preview', badMix)).ok, false);
+  const overlap = f.call('patch_file', { filePath: 'multi.txt', edits: [{ oldText: 'line 02\nline 03', newText: 'a' }, { oldText: 'line 03\nline 04', newText: 'b' }], expectedHash: fileHash });
+  assert.equal((await f.post('/preview', overlap)).ok, false);
+  const multi = f.call('patch_file', { filePath: 'multi.txt', edits: [{ oldText: 'line 27', newText: 'twenty-seven' }, { oldText: 'line 03', newText: 'three' }], expectedHash: fileHash });
+  const preview = await f.post('/preview', multi);
+  assert.equal(preview.ok, true, preview.error);
+  assert.equal((preview.diff.match(/^@@ /gm) || []).length, 2, 'should emit two separate hunks');
+  assert.equal((await f.post('/execute', { ...multi, approvalId: preview.approvalId })).ok, true);
+  const updated = fs.readFileSync(path.join(f.root, 'multi.txt'), 'utf8');
+  assert.match(updated, /three/); assert.match(updated, /twenty-seven/);
+});
+
+test('search_text filters by extensions and caseSensitive; commandTimeout is configurable and exposed', async t => {
+  const f = await fixture(t, { commandTimeout: 45000 });
+  assert.equal((await f.post('/health')).commandTimeout, 45000);
+  fs.writeFileSync(path.join(f.root, 'code.ts'), 'const Needle = 1;\nconst needle = 2;\n');
+  fs.writeFileSync(path.join(f.root, 'notes.md'), 'Needle in markdown\n');
+  const tsOnly = await f.execute('search_text', { query: 'needle', extensions: ['ts'] });
+  assert.match(tsOnly.output, /code\.ts:1:/); assert.doesNotMatch(tsOnly.output, /notes\.md/);
+  const exactCase = await f.execute('search_text', { query: 'Needle', extensions: ['.ts'], caseSensitive: true });
+  assert.match(exactCase.output, /code\.ts:1:/); assert.doesNotMatch(exactCase.output, /code\.ts:2:/);
+  assert.equal((await f.execute('search_text', { query: 'needle', extensions: ['../bad'] })).ok, false);
+});
+
+test('read endpoints allow higher headroom than action rate limits', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 130; i++) {
+    const res = await f.post('/health');
+    assert.equal(res.status, 200, `failed at ${i}`);
+  }
+});
+
+test('read_files reads multiple files with hashes, knownHash, paging budget and jail enforcement', async t => {
+  const f = await fixture(t);
+  fs.writeFileSync(path.join(f.root, 'a.txt'), 'alpha\n');
+  fs.writeFileSync(path.join(f.root, 'b.txt'), 'beta\n');
+  const batch = await f.execute('read_files', { files: [{ filePath: 'a.txt' }, { filePath: 'b.txt', numbered: true }] });
+  assert.equal(batch.ok, true);
+  assert.match(batch.output, /\[a\.txt:1-2\/2/); assert.match(batch.output, /1: beta/);
+  assert.equal(batch.fileHashes['a.txt'], hash('alpha\n'));
+  const unchanged = await f.execute('read_files', { files: [{ filePath: 'a.txt', knownHash: batch.fileHashes['a.txt'] }, { filePath: 'b.txt' }] });
+  assert.match(unchanged.output, /a\.txt SHA256:.*Tidak berubah/s);
+  fs.writeFileSync(path.join(f.root, 'big1.txt'), 'x'.repeat(7000));
+  fs.writeFileSync(path.join(f.root, 'big2.txt'), 'y'.repeat(7000));
+  const paged = await f.execute('read_files', { files: [{ filePath: 'big1.txt' }, { filePath: 'big2.txt' }] });
+  assert.equal(paged.ok, true); assert.equal(paged.nextIndex, 1); assert.match(paged.output, /\[nextIndex=1\]$/);
+  assert.equal((await f.execute('read_files', { files: [{ filePath: 'a.txt' }, { filePath: '.env' }] })).ok, false);
 });

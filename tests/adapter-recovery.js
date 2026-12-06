@@ -42,6 +42,59 @@
       finally { editor.removeEventListener(eventType, delay, true); doc.execCommand = exec; }
       assert(result.ok && result.draft === 'late result', 'async input commit failed'); setText('');
     });
+    await check(`${provider}: intermediate partial text settles before verification and sends exactly once`, async () => {
+      setText(''); const editor = adapter.editor(), exec = doc.execCommand;
+      const eventType = editor.tagName === 'TEXTAREA' ? 'input' : 'paste';
+      const value = '[TOOL_RESULT id="settling" status="OK"]\nline one\n\n  line two'; let inputs = 0;
+      const delay = event => { inputs++; event.preventDefault(); event.stopImmediatePropagation(); setText(value.slice(0, 18)); setTimeout(() => setText(value), 900); };
+      editor.addEventListener(eventType, delay, true); doc.execCommand = () => { throw new Error('must not insert twice'); };
+      let result;
+      try { result = await adapter.insert(value, { requireEmpty: true }); }
+      finally { editor.removeEventListener(eventType, delay, true); doc.execCommand = exec; }
+      assert(result.ok && inputs === 1, 'partial intermediate draft paused or duplicated');
+      const before = w.fixture.sends; assert((await adapter.send(result.draft)).ok, 'settled draft did not send');
+      assert(w.fixture.sends === before + 1, 'sent more than once');
+    });
+    await check(`${provider}: replacement composer can finish the pending insertion`, async () => {
+      setText(''); const editor = adapter.editor(), exec = doc.execCommand;
+      const eventType = editor.tagName === 'TEXTAREA' ? 'input' : 'paste', value = 'replacement complete';
+      const replace = event => { event.preventDefault(); event.stopImmediatePropagation(); setText('replacement'); setTimeout(() => { w.fixture.replaceEditor(); setText(value); }, 700); };
+      editor.addEventListener(eventType, replace, true); doc.execCommand = () => false;
+      let result;
+      try { result = await adapter.insert(value, { requireEmpty: true }); }
+      finally { editor.removeEventListener(eventType, replace, true); doc.execCommand = exec; }
+      assert(result.ok && !editor.isConnected && adapter.userText(adapter.editor()) === value, 'replacement did not settle'); setText('');
+    });
+    await check(`${provider}: timed-out partial draft is rechecked without appending and can recover`, async () => {
+      setText(''); const editor = adapter.editor(), exec = doc.execCommand;
+      const eventType = editor.tagName === 'TEXTAREA' ? 'input' : 'paste', value = 'eventually complete'; let inputs = 0;
+      const partial = event => { inputs++; event.preventDefault(); event.stopImmediatePropagation(); setText('eventually'); };
+      editor.addEventListener(eventType, partial, true); doc.execCommand = () => false;
+      let result;
+      try { result = await adapter.insert(value, { requireEmpty: true }); }
+      finally { editor.removeEventListener(eventType, partial, true); doc.execCommand = exec; }
+      assert(!result.ok && !result.retryable && result.expectedDraft === value, 'partial result lost ownership');
+      const unchanged = await adapter.insert(value, { resumeDraft: result.expectedDraft });
+      assert(!unchanged.ok && adapter.userText(editor) === 'eventually' && inputs === 1, 'manual recheck appended text');
+      setText(value); const recovered = await adapter.insert(value, { requireEmpty: true, resumeDraft: result.expectedDraft });
+      assert(recovered.ok && adapter.userText(editor) === value, 'late complete draft not adopted'); setText('');
+    });
+    await check(`${provider}: a transient exact match is not sent after the draft changes`, async () => {
+      setText(''); const editor = adapter.editor(), exec = doc.execCommand;
+      const eventType = editor.tagName === 'TEXTAREA' ? 'input' : 'paste';
+      const change = event => { event.preventDefault(); event.stopImmediatePropagation(); setText('exact'); setTimeout(() => setText('user changed draft'), editor.tagName === 'TEXTAREA' ? 300 : 500); };
+      editor.addEventListener(eventType, change, true); doc.execCommand = () => false;
+      let result;
+      try { result = await adapter.insert('exact', { requireEmpty: true }); }
+      finally { editor.removeEventListener(eventType, change, true); doc.execCommand = exec; }
+      assert(!result.ok && !result.retryable && adapter.userText(editor) === 'user changed draft', 'transient exact match accepted'); setText('');
+    });
+    await check(`${provider}: CRLF and paragraph serialization preserve blank lines and indentation`, async () => {
+      setText(''); const value = 'first\r\n\r\n  indented\r\nlast';
+      const result = await adapter.insert(value, { requireEmpty: true });
+      assert(result.ok && result.draft === 'first\n\n  indented\nlast', 'newline representation mismatch');
+      assert(adapter.userText(adapter.editor()).replace(/\r\n?/g, '\n') === result.draft, 'payload lost whitespace'); setText('');
+    });
     await check(`${provider}: replacing editor after dispatch is not mistaken for successful send`, async () => {
       setText(''); const value = '[TOOL_RESULT id="uncertain" status="OK"]\nresult'; await adapter.insert(value, { requireEmpty: true });
       const button = doc.querySelector('[aria-label="Send message"]'), before = w.fixture.sends;
@@ -64,6 +117,47 @@
       button.addEventListener('click', decorate, { once: true });
       const before = w.fixture.sends, result = await adapter.send(value);
       assert(result.ok && w.fixture.sends === before + 1, 'rendered action label blocked receipt');
+    });
+    await check(`${provider}: visually-hidden screen-reader label inside user query does not break receipt`, async () => {
+      const value = '[TOOL_RESULT id="sr-receipt" status="OK"]\n.ai-handoff.md\n.gitignore'; setText('');
+      await adapter.insert(value, { requireEmpty: true });
+      const button = doc.querySelector('[aria-label="Send message"]');
+      button.addEventListener('click', () => {
+        const node = adapter.userNodes().at(-1); node.replaceChildren();
+        const qt = doc.createElement('div'); qt.className = 'query-text';
+        const sr = doc.createElement('h5'); sr.className = 'cdk-visually-hidden screen-reader-user-query-label';
+        sr.textContent = 'You said [TOOL_RESULT id="sr-receipt" status="OK"] .ai-handoff.md...';
+        const p0 = doc.createElement('p'); p0.append(doc.createElement('br'));
+        const p1 = doc.createElement('p'); p1.textContent = '[TOOL_RESULT id="sr-receipt" status="OK"]';
+        const p2 = doc.createElement('p'); p2.textContent = '.ai-handoff.md';
+        const p3 = doc.createElement('p'); p3.textContent = '.gitignore';
+        qt.append(sr, p0, p1, p2, p3); node.append(qt);
+      }, { once: true });
+      const before = w.fixture.sends, result = await adapter.send(value);
+      assert(result.ok && w.fixture.sends === before + 1, 'screen-reader label blocked receipt');
+    });
+    await check(`${provider}: flattened result and repair-feedback headers confirm a single send`, async () => {
+      for (const header of ['[TOOL_RESULT id="flat-result" status="OK"]', '[BRIDGE_ERROR id="flat-error" type="invalid_request"]']) {
+        setText(''); const value = header + '\nbody'; await adapter.insert(value, { requireEmpty: true });
+        const button = doc.querySelector('[aria-label="Send message"]');
+        button.addEventListener('click', () => { const node = adapter.userNodes().at(-1); node.replaceChildren(); const content = doc.createElement('div'); content.className = 'query-text'; const h = doc.createElement('span'); h.textContent = header; const body = doc.createElement('span'); body.textContent = 'body'; content.append(h, body); node.append(content); }, { once: true });
+        const before = w.fixture.sends, result = await adapter.send(value);
+        assert(result.ok && w.fixture.sends === before + 1, 'flattened header did not confirm');
+      }
+    });
+    await check(`${provider}: reused user-message node can confirm new receipt text`, async () => {
+      setText(''); const value = '[TOOL_RESULT id="reused-user" status="OK"]\nbody'; await adapter.insert(value, { requireEmpty: true });
+      w.fixture.setAcceptSend(false); const node = adapter.userNodes().at(-1), before = w.fixture.sends;
+      doc.querySelector('[aria-label="Send message"]').addEventListener('click', () => { node.textContent = value; setText(''); }, { once: true });
+      try { assert((await adapter.send(value)).ok && w.fixture.sends === before + 1, 'reused message node was ignored'); }
+      finally { w.fixture.setAcceptSend(true); }
+    });
+    await check(`${provider}: rerendering an already present matching receipt does not confirm a new send`, async () => {
+      setText(''); const value = '[TOOL_RESULT id="old-receipt" status="OK"]\nbody';
+      const node = w.fixture.addUser(value); await adapter.insert(value, { requireEmpty: true }); w.fixture.setAcceptSend(false);
+      doc.querySelector('[aria-label="Send message"]').addEventListener('click', () => node.replaceWith(node.cloneNode(true)), { once: true });
+      try { const result = await adapter.send(value); assert(!result.ok && result.dispatched, 'old message rerender confirmed a fresh send'); }
+      finally { w.fixture.setAcceptSend(true); setText(''); }
     });
     await check(`${provider}: a composer replaced on focus waits instead of writing into a detached editor`, async () => {
       setText(''); const old = adapter.editor(); doc.querySelector('[aria-label="Send message"]').focus();

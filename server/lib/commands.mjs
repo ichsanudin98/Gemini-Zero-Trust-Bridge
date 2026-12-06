@@ -172,6 +172,15 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
     return launch(bin, prepared);
   }
+  async function preflight() {
+    if (!dockerImage) return;
+    try {
+      const info = await run('docker', ['image', 'inspect', dockerImage], { cwd: ws.root, timeout: 5000 });
+      if (info.code !== 0) throw new Error(info.output || `Image Docker "${dockerImage}" tidak ditemukan secara lokal.`);
+    } catch (err) {
+      throw new Error(`Preflight Docker gagal (${dockerImage}): ${err.message}`);
+    }
+  }
   async function shutdown() {
     closing = true;
     for (const child of children) {
@@ -179,5 +188,5 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
     await Promise.all([...containers].map(name => run('docker', ['rm', '-f', name], { cwd: ws.root, timeout: 1500 }).catch(() => {})));
   }
-  return { execute, shutdown };
+  return { execute, preflight, shutdown };
 }

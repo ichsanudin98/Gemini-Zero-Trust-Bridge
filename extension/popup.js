@@ -33,6 +33,7 @@ function render() {
   $('connectionState').textContent = connected ? session.online ? '● Terhubung' : '○ Server offline' : 'Belum terhubung';
   $('connectionState').dataset.online = String(Boolean(online));
   $('workspaceName').textContent = connected ? session.workspace : 'Hubungkan workspace';
+  $('workspaceName').dataset.connected = String(Boolean(connected));
   $('workspaceMeta').textContent = connected ? `Port ${session.port} · ${activeProviderName}${session.dockerMode ? ' · Docker aktif' : ''}` : sessions.length ? 'Pilih koneksi yang tersedia atau hubungkan workspace baru.' : 'Mulai dengan kode koneksi dari terminal.';
   $('notProviderHint').hidden = isProviderTab;
   $('workspacePicker').hidden = !isProviderTab || !sessions.length;
@@ -41,6 +42,9 @@ function render() {
   $('tabWorkspaceSelect').disabled = saving;
   $('unbind').hidden = !connected; $('unbind').disabled = saving;
   $('workSection').hidden = !connected; $('accessSection').hidden = !connected;
+  $('stepLimitGroup').hidden = !connected;
+  $('savedSessionsGroup').hidden = !sessions.length;
+  $('onboardingSteps').hidden = Boolean(sessions.length);
   for (const button of modeButtons) { button.setAttribute('aria-pressed', String(button.dataset.mode === mode)); button.disabled = !online || saving; }
   $('modeDescription').textContent = ZT.workModes[mode]?.description || 'Mengikuti pilihan otomatisasi di bawah. Mengikuti izin perintah rutin di bawah.';
   for (const key of autoKeys) { $(key).checked = policy[key]; $(key).disabled = !online || saving; }
@@ -148,8 +152,9 @@ $('connectForm').addEventListener('submit', async event => {
     if (isProviderTab) focusMode();
   }
 });
-$('copyId').addEventListener('click', async () => {
-  try { await navigator.clipboard.writeText(chrome.runtime.id); $('copyId').textContent = 'ID tersalin'; }
+for (const id of ['copyId', 'copyIdInline']) $(id).addEventListener('click', async event => {
+  const button = event.currentTarget;
+  try { await navigator.clipboard.writeText(chrome.runtime.id); button.textContent = 'ID tersalin ✓'; }
   catch { feedback('ID belum tersalin. Coba kembali.'); }
 });
 $('forget').addEventListener('click', () => mutate({ type: 'WIPE_SESSION', port: $('forgetSession').value }));
