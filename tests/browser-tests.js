@@ -26,6 +26,14 @@
       assert((await adapter.insert(text, { requireEmpty: true })).ok, 'insert failed');
       assert(!(await adapter.insert('must not overwrite', { requireEmpty: true })).ok, 'must preserve existing draft');
     });
+    await check(`${provider}: readiness ignores hidden streaming controls and disabled decoy editors`, () => {
+      const stale = doc.createElement('div'); stale.setAttribute('aria-busy', 'true'); stale.setAttribute('data-is-streaming', 'true');
+      stale.className = 'result-streaming'; stale.style.visibility = 'hidden'; adapter.responseNodes().at(-1).append(stale);
+      const stop = doc.createElement('button'); stop.setAttribute('aria-label', 'Stop generating'); stop.style.visibility = 'hidden'; doc.body.append(stop);
+      const live = adapter.editor(), decoy = live.cloneNode(false); decoy.setAttribute('aria-disabled', 'true'); live.before(decoy);
+      assert(adapter.editor() === live, 'selected disabled decoy'); assert(!adapter.isGenerating(), 'hidden streaming marker blocked automation');
+      decoy.remove(); stale.remove(); stop.remove();
+    });
     await check(`${provider}: changed draft blocks send; accepted send clicks exactly once`, async () => {
       const before = w.fixture.sends;
       assert(!(await adapter.send('wrong draft')).ok, 'changed draft should block');
@@ -45,9 +53,27 @@
       assert(host && host.shadowRoot === null, 'closed Shadow DOM missing');
       assert(w.fixture.view.queue.items.size === 1, 'settled assistant call must be queued');
     });
+    await check(`${provider}: panel preserves expanded details, scroll and keyboard focus on refresh`, () => {
+      const shadow = w.fixture.shadow, item = w.fixture.view.queue.items.get('fixture_read'), original = item.call.args;
+      try {
+        item.call.args = { ...original, displayFixture: Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`line${i}`, 'visual regression fixture'])) };
+        w.fixture.actions.refresh();
+        const details = shadow.querySelector('article details'); details.open = true;
+        const summary = details.querySelector('summary'); summary.focus();
+        const pre = details.querySelector('pre'); pre.scrollTop = 40;
+        const scroll = pre.scrollTop; assert(scroll > 0, 'fixture did not exercise code scrolling');
+        const expand = shadow.getElementById('expand'); expand.scrollTop = 30; const panelScroll = expand.scrollTop;
+        w.fixture.actions.refresh();
+        const restored = shadow.querySelector('article details');
+        assert(restored.open, 'expanded request collapsed');
+        assert(shadow.activeElement === restored.querySelector('summary'), 'keyboard focus lost');
+        assert(restored.querySelector('pre').scrollTop === scroll, 'code scroll reset');
+        assert(expand.scrollTop === panelScroll, 'panel scroll reset');
+      } finally { item.call.args = original; w.fixture.actions.refresh(); }
+    });
     await check(`${provider}: synthetic approval click is refused`, async () => {
       const before = w.fixture.executions;
-      [...w.fixture.shadow.querySelectorAll('button')].find(b => b.textContent === 'Approve & Run').click();
+      [...w.fixture.shadow.querySelectorAll('button')].find(b => b.textContent === 'Jalankan').click();
       await new Promise(resolve => setTimeout(resolve, 20)); assert(w.fixture.executions === before, 'synthetic click executed');
     });
     await check(`${provider}: controller executes, inserts full result and retains log`, async () => {
@@ -59,6 +85,7 @@
       await adapter.send(item.draft); await new Promise(resolve => setTimeout(resolve, 700));
       assert(!w.fixture.view.queue.items.has('fixture_read'), 'manual send receipt did not complete queue');
       assert(w.fixture.view.logs[0].status === 'SENT', 'manual send not logged');
+      assert(w.fixture.shadow.getElementById('notice').textContent.includes('Terkirim'), 'delivery confirmation missing');
       assert(w.fixture.executions === before, 'delivery executed tool again');
     });
     await check(`${provider}: two results in one manual message both finish without replay`, async () => {
@@ -92,6 +119,76 @@
       assert(w.fixture.sends === before + 1, 'auto send must be accepted once');
       assert(w.fixture.view.logs[0].status === 'SENT', 'missing automatic send log');
     });
+    await check(`${provider}: routine tasks and permitted local Git add/commit run and send automatically; install stays manual`, async () => {
+      w.fixture.setPolicy({ autoRead: true, autoEdit: true, autoTasks: true, autoInsert: true, autoSend: true });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const commands = [['npm', ['run', 'build']], ['pytest', ['-q']], ['go', ['test', './...']], ['./gradlew', ['build']], ['git', ['add', 'demo.js']], ['git', ['commit', '-m', 'local fixture']]];
+      for (const [index, [command, args]] of commands.entries()) {
+        const before = w.fixture.executions, sent = w.fixture.sends;
+        w.fixture.addUser('run next task');
+        w.fixture.addAssistant({ id: `routine_${index}`, tool: 'run_command', args: { command, args } });
+        await new Promise(resolve => setTimeout(resolve, 2600));
+        assert(w.fixture.executions === before + 1 && w.fixture.sends === sent + 1, `${command} did not complete automatically`);
+      }
+      const before = w.fixture.executions;
+      w.fixture.addAssistant({ id: 'manual_install', tool: 'run_command', args: { command: 'npm', args: ['install'] } });
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      assert(w.fixture.executions === before, 'install ran automatically');
+      assert(w.fixture.view.queue.items.get('manual_install')?.state === 'PENDING', 'manual command missing');
+      w.fixture.actions.skip(w.fixture.view.queue.items.get('manual_install'));
+    });
+    await check(`${provider}: Prompt and Handoff include the local skill catalog without extra controls`, async () => {
+      await w.fixture.actions.prompt();
+      assert(w.fixture.copiedText.includes('fixture-review') && w.fixture.copiedText.includes('read_skill:'), 'Prompt lacks local skills');
+      await w.fixture.actions.handoff();
+      assert(w.fixture.copiedText.includes('fixture-review') && w.fixture.copiedText.includes('=== HANDOFF ==='), 'Handoff lacks local skills');
+      assert(w.fixture.copiedText.length <= 6200, 'Handoff budget exceeded');
+    });
+    await check(`${provider}: local skill tools execute and deliver automatically with Auto-Read`, async () => {
+      const before = w.fixture.executions, sent = w.fixture.sends;
+      for (const [i, [tool, args]] of [['list_skills', { query: 'review' }], ['read_skill', { skillId: 'skill-' + '1'.repeat(24) }]].entries()) {
+        w.fixture.addUser('use relevant local skill');
+        w.fixture.addAssistant({ id: `auto_skill_${i}`, tool, args });
+        await new Promise(resolve => setTimeout(resolve, 2600));
+        assert(w.fixture.executions === before + i + 1 && w.fixture.sends === sent + i + 1, 'skill did not complete automatically');
+        assert(w.fixture.view.logs[0].call.tool === tool, 'missing skill result');
+      }
+    });
+    await check(`${provider}: malformed JSON is visible, never executes, and automatic feedback stops after two`, async () => {
+      w.fixture.setPolicy({ autoRead: true, autoEdit: true, autoTasks: true, autoInsert: true, autoSend: true });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const before = w.fixture.executions, sent = w.fixture.sends;
+      for (let i = 0; i < 3; i++) {
+        w.fixture.addUser('format recovery');
+        const node = w.fixture.addAssistant({ id: `broken_${i}`, tool: 'write_file', args: { filePath: 'bad.txt', content: `private${i}\ntext` } });
+        node.querySelector('code').textContent = node.querySelector('code').textContent.replace('\\n', '\n');
+        await new Promise(resolve => setTimeout(resolve, 2600));
+        assert(w.fixture.executions === before, 'malformed request executed');
+        assert(w.fixture.sends === sent + Math.min(i + 1, 2), 'feedback limit not respected');
+      }
+      const item = [...w.fixture.view.queue.items.values()].find(x => x.formatError);
+      assert(item && !item.formatAuto, 'third diagnostic missing');
+      assert(w.fixture.shadow.textContent.includes('Format request tidak valid'), 'no visible format error');
+      assert(!item.formatted.includes('private'), 'feedback echoed payload');
+      w.fixture.actions.skip(item);
+      // A valid new call resumes normal execution and clears consecutive failures.
+      w.fixture.addUser('corrected request');
+      w.fixture.addAssistant({ id: 'after_format_fix', tool: 'read_file', args: { filePath: 'demo.js' } });
+      await new Promise(resolve => setTimeout(resolve, 2600));
+      assert(w.fixture.executions === before + 1 && w.fixture.sends === sent + 3, 'valid correction did not resume');
+      w.fixture.setPolicy({ autoInsert: true, autoSend: false });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const node = w.fixture.addAssistant({ id: 'manual_format', tool: 'write_file', args: { content: 'private\ntext' } });
+      node.querySelector('code').textContent = node.querySelector('code').textContent.replace('\\n', '\n');
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const manual = [...w.fixture.view.queue.items.values()].find(x => x.formatError);
+      assert(manual && !manual.formatAuto && manual.state === 'ERROR', 'manual diagnostic auto-inserted');
+      await w.fixture.actions.insert(manual);
+      assert((await adapter.send(manual.draft)).ok, 'manual feedback send failed');
+      await new Promise(resolve => setTimeout(resolve, 700));
+      assert(!w.fixture.view.queue.items.has(manual.call.id), 'manual feedback stuck pending');
+      w.fixture.setPolicy({ autoRead: true, autoEdit: true, autoTasks: true, autoInsert: true, autoSend: true });
+    });
     await check(`${provider}: delayed assistant history before the newest user turn stays manual`, async () => {
       const before = w.fixture.executions;
       w.fixture.addAssistant({ id: 'fixture_delayed', tool: 'list_files', args: {} });
@@ -100,20 +197,59 @@
       assert(w.fixture.executions === before, 'old assistant history executed');
       const item = w.fixture.view.queue.items.get('fixture_delayed'); assert(item && !item.allowAuto, 'old response should be manual'); w.fixture.actions.skip(item);
     });
-    await check(`${provider}: existing draft pauses automatic insertion`, async () => {
+    await check(`${provider}: existing draft waits without pausing or modifying user text`, async () => {
       const editor = adapter.editor(); if (editor.tagName === 'TEXTAREA') editor.value = 'user draft'; else editor.textContent = 'user draft';
       const before = w.fixture.sends;
       w.fixture.addAssistant({ id: 'fixture_draft', tool: 'list_files', args: {} });
       await new Promise(resolve => setTimeout(resolve, 2500));
-      assert(w.fixture.sends === before, 'submitted existing draft'); assert(w.fixture.view.auto.paused, 'must pause on draft');
+      assert(w.fixture.sends === before, 'submitted existing draft'); assert(!w.fixture.view.auto.paused && w.fixture.view.auto.waiting?.kind === 'draft', 'must wait on draft');
       assert((editor.value || editor.textContent) === 'user draft', 'draft changed');
     });
-    await check(`${provider}: resume delivers ready result without executing again`, async () => {
+    await check(`${provider}: clearing user draft resumes delivery without executing again`, async () => {
       const item = w.fixture.view.queue.items.get('fixture_draft'), before = w.fixture.executions;
       const editor = adapter.editor(); if (editor.tagName === 'TEXTAREA') editor.value = ''; else editor.textContent = '';
-      await w.fixture.actions.pause(); await new Promise(resolve => setTimeout(resolve, 1000));
-      assert(!w.fixture.view.queue.items.has(item.call.id), 'ready result not delivered');
+      await new Promise(resolve => setTimeout(resolve, 1800));
+      assert(!w.fixture.view.queue.items.has(item.call.id), 'ready result not delivered automatically');
       assert(w.fixture.executions === before, 'resume repeated execution');
+    });
+    await check(`${provider}: disabled send button recovers without replaying the tool or double send`, async () => {
+      const send = doc.querySelector('[aria-label="Send message"]'); send.disabled = true;
+      w.fixture.addAssistant({ id: 'wait_send', tool: 'list_files', args: {} });
+      const before = w.fixture.executions, sent = w.fixture.sends;
+      await new Promise(resolve => setTimeout(resolve, 5200));
+      assert(!w.fixture.view.auto.paused && w.fixture.sends === sent, 'unready send should wait');
+      send.disabled = false;
+      await new Promise(resolve => setTimeout(resolve, 2600));
+      assert(w.fixture.executions === before + 1 && w.fixture.sends === sent + 1, 'recovery replayed or failed');
+    });
+    await check(`${provider}: remounted editor before send refills the stored result without replay`, async () => {
+      const send = doc.querySelector('[aria-label="Send message"]'); send.disabled = true;
+      const before = w.fixture.executions, sent = w.fixture.sends;
+      w.fixture.addUser('check remount recovery');
+      w.fixture.addAssistant({ id: 'remount_delivery', tool: 'list_files', args: {} });
+      await new Promise(resolve => setTimeout(resolve, 2500));
+      const item = w.fixture.view.queue.items.get('remount_delivery'); assert(item?.result && item.state === 'IN_DRAFT', 'missing stored result');
+      w.fixture.replaceEditor(); send.disabled = false;
+      await new Promise(resolve => setTimeout(resolve, 3300));
+      assert(w.fixture.executions === before + 1 && w.fixture.sends === sent + 1, 'remount replayed tool or failed delivery');
+      assert(!w.fixture.view.auto.paused && !w.fixture.view.queue.items.has('remount_delivery'), 'recovery stuck pending');
+    });
+    await check(`${provider}: disabled composer waits then resumes when writable without another grant`, async () => {
+      const editor = adapter.editor(); editor.setAttribute('aria-disabled', 'true');
+      const before = w.fixture.executions, sent = w.fixture.sends;
+      w.fixture.addUser('disabled composer');
+      w.fixture.addAssistant({ id: 'disabled_editor', tool: 'list_files', args: {} });
+      await new Promise(resolve => setTimeout(resolve, 2300));
+      assert(!w.fixture.view.auto.paused && w.fixture.sends === sent, 'disabled editor must wait');
+      const originalNow = w.Date.now;
+      try {
+        w.Date.now = () => originalNow() + 65000;
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        assert(!w.fixture.view.auto.paused, 'readiness wait forced a manual pause after 60 seconds');
+      } finally { w.Date.now = originalNow; }
+      editor.removeAttribute('aria-disabled'); w.dispatchEvent(new w.Event('focus'));
+      await new Promise(resolve => setTimeout(resolve, 2400));
+      assert(w.fixture.executions === before + 1 && w.fixture.sends === sent + 1, 'writable recovery failed');
     });
     await check(`${provider}: failed patch preview returns error to provider without executing`, async () => {
       w.fixture.setPolicy({ autoEdit: true, autoInsert: true, autoSend: true, maxSteps: 3 });
@@ -146,7 +282,7 @@
       const item = (await w.fixture.view.queue.add({ id: 'uncertain_send', tool: 'read_file', args: { filePath: 'demo.js' } }, w.fixture.state())).item;
       item.source = adapter.responseNodes().at(-1); w.fixture.setAcceptSend(false);
       const before = w.fixture.sends, executions = w.fixture.executions;
-      await w.fixture.actions.run(item); await new Promise(resolve => setTimeout(resolve, 3700));
+      await w.fixture.actions.run(item); await new Promise(resolve => setTimeout(resolve, 7000));
       assert(item.state === 'IN_DRAFT' && item.sendDispatched && w.fixture.view.auto.paused, 'uncertain send must remain tracked and paused');
       assert(w.fixture.sends === before + 1, 'first send missing or repeated');
       await w.fixture.actions.pause(); await new Promise(resolve => setTimeout(resolve, 500));

@@ -22,7 +22,8 @@ test('manager isolates runtime, restarts with original Docker setting, exits on 
   const env = { ...process.env, XDG_CONFIG_HOME: config, ZT_BRIDGE_RUNTIME_DIR: runtime, ZT_BRIDGE_NO_CLIPBOARD: '1' };
   const command = (...args) => exec('bash', [script, ...args], { env, timeout: 15000 });
   try {
-    await command('start', workspace, String(port));
+    const started = await command('start', workspace, String(port));
+    assert.match(started.stdout, new RegExp(`ztbridge:v1:${port}:[a-f0-9]{64}`));
     const logfile = path.join(runtime, 'sessions', `${port}.log`);
     assert.match(fs.readFileSync(logfile, 'utf8'), /Docker\s+: OFF/);
     const before = /Token\s+: ([a-f0-9]+)/.exec(fs.readFileSync(logfile, 'utf8'))[1];

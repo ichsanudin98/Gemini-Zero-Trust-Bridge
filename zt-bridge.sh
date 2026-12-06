@@ -407,10 +407,11 @@ EOF
   echo -e "\n${GREEN}✅ Zero Trust Bridge v2 AKTIF!${NC}"
   echo -e "   Workspace : $(basename "$resolved_ws") ${DIM}($resolved_ws)${NC}"
   echo -e "   Port      : ${CYAN}$port${NC} (PID $pid)"
-  echo -e "   Token     : ${CYAN}$token${NC}"
 
-  if copy_to_clipboard "$token"; then
-    echo -e "   Clipboard : ${GREEN}Token otomatis tersalin! Masukkan Port $port & Ctrl+V di Popup Extension.${NC}"
+  local connection_code="ztbridge:v1:$port:$token"
+  echo -e "   Koneksi   : ${CYAN}$connection_code${NC}"
+  if copy_to_clipboard "$connection_code"; then
+    echo -e "   Clipboard : ${GREEN}Kode koneksi tersalin! Tempel di Popup Extension, lalu klik Hubungkan.${NC}"
   else
     echo -e "   Clipboard : ${DIM}(Install xclip/wl-clipboard jika ingin auto-copy)${NC}"
   fi
@@ -498,10 +499,11 @@ show_session_detail() {
   echo -e "Workspace : ${ACTIVE_WORKSPACE:-unknown}"
   echo -e "Docker    : ${ACTIVE_DOCKER:-OFF}"
   echo -e "Log (RAM) : $(log_file_of "$p")"
-  echo -e "Token     : ${CYAN}${token:-tidak terbaca}${NC}"
 
-  if [ -n "$token" ] && copy_to_clipboard "$token"; then
-    echo -e "Clipboard : ${GREEN}Token port $p disalin ke clipboard!${NC}"
+  local connection_code="ztbridge:v1:$p:$token"
+  if [ -n "$token" ]; then echo -e "Koneksi   : ${CYAN}$connection_code${NC}"; fi
+  if [ -n "$token" ] && copy_to_clipboard "$connection_code"; then
+    echo -e "Clipboard : ${GREEN}Kode koneksi port $p disalin ke clipboard!${NC}"
   fi
 }
 

@@ -17,9 +17,9 @@ The Node suite uses temporary workspaces, dummy secrets, an ephemeral-port bridg
 node tests/serve-fixtures.mjs
 ```
 
-Open [the local test runner](http://127.0.0.1:43199/tests/browser-tests.html). It runs 60 checks against three representative DOM fixtures, including paragraph-based rich editors, multi-line/blank-line preservation, manual and combined result receipts, ready-result recovery without replay, failed-patch feedback, explicit policy resume, persistent manual pause, and uncertain-send non-retry. Fixtures mock the bridge: no real filesystem operations, credentials, provider messages or external requests. They exercise real provider adapter/core/widget source files. A test-only mock retains widget/controller handles to exercise internal actions and separately verify that synthetic approval clicks are rejected; those handles are never loaded by the extension manifest. The fixture server only serves `tests/` and `extension/` on localhost.
+Open [the local test runner](http://127.0.0.1:43199/tests/browser-tests.html). It runs 69 checks against three representative DOM fixtures, including paragraph-based rich editors, multi-line/blank-line preservation, manual and combined result receipts, ready-result recovery without replay, failed-patch feedback, explicit policy resume, persistent manual pause, and uncertain-send non-retry. Fixtures mock the bridge: no real filesystem operations, credentials, provider messages or external requests. They exercise real provider adapter/core/widget source files. A test-only mock retains widget/controller handles to exercise internal actions and separately verify that synthetic approval clicks are rejected; those handles are never loaded by the extension manifest. The fixture server only serves `tests/` and `extension/` on localhost.
 
-The [popup runner](http://127.0.0.1:43199/tests/popup-tests.html) runs 12 checks against the real popup HTML/JS with test-only Chrome APIs: mode presets, custom dependencies, optional limits, combined/revoked toolchains, save errors, onboarding, reconnection, pause status, old/offline servers, narrow/enlarged layouts and forgetting connections. Its HTML is served from the actual extension file with a test-only mock injected by the local fixture server.
+The [popup runner](http://127.0.0.1:43199/tests/popup-tests.html) runs 14 checks against the real popup HTML/JS with test-only Chrome APIs: mode presets, custom dependencies, optional limits, combined/revoked toolchains, save errors, onboarding, reconnection, pause status, old/offline servers, narrow/enlarged layouts and forgetting connections. Its HTML is served from the actual extension file with a test-only mock injected by the local fixture server.
 
 Standalone pages are useful for trusted-click UI checks:
 
@@ -40,9 +40,9 @@ Use a disposable repository with dummy `.env`, ordinary UTF-8 files, a symlink t
 5. Reject/Skip a request, reload the page, and confirm the same ID does not execute again. A reused ID with different args should pause automation/report conflict.
 6. Enable Auto-Read for one binding. Make a trusted manual send and verify only the next new latest assistant response runs. Existing history must remain manual. Check step limit, Pause, Resume, and Off. Confirm another tab stays in Manual. Also test unlimited mode past 30 requests and a deliberate finite limit.
 7. Enable Auto-Insert/Send only in the disposable chat. Check empty-editor insertion, full-text preservation, single accepted send, and a pause when editor/send readiness is missing. Pre-existing drafts must prevent automatic insertion/submission.
-8. Enable Auto-Edit deliberately. Use an expected hash; verify a changed file is rejected and its error is returned according to Auto-Insert/Send permissions; the model must read again before creating a corrected call. `run_command` must always stay manual.
+8. Enable Auto-Edit deliberately. Use an expected hash; verify a changed file is rejected and its error is returned according to Auto-Insert/Send permissions; the model must read again before creating a corrected call. Routine build/test/lint commands may run automatically only with Auto-Tasks and an enabled toolchain. Installation, arbitrary runners and Git rm must remain manual. Local Git add/commit require both Auto-Tasks and Git Write.
 9. Bind a different workspace while a card is pending; old cards must be discarded. Navigate to another chat while a command runs; its output must not enter the new chat. Returning to an earlier conversation must load its scoped log.
-10. Run strict Git status/diff/log/show; try `.env`, path traversal, symlink escape, `git add .`, `git push`, raw `rm`, and dangerous flags. Enable Git Write and stage explicit safe files; commit/rm require the checkbox. A pre-staged sensitive path must block commit.
+10. Run strict Git status/diff/log/show; try `.env`, path traversal, symlink escape, `git add .`, `git push`, raw `rm`, and dangerous flags. Enable Git Write and stage explicit safe files; manual commit and all Git rm requests require the checkbox. A pre-staged sensitive path must block commit.
 11. Run an approved slow/failing project script with a selected toolchain; popup health remains responsive and nonzero exit status is an error. Check a timeout using the same request ID rather than creating a new mutation.
 12. Record handoff notes, copy Handoff, bind the same workspace on another provider, paste/send, and confirm the target verifies file/Git state before continuing.
 
@@ -68,3 +68,35 @@ Reproduce the reported bugs by inserting a completed tool result into a paragrap
 ## Popup visual and keyboard acceptance
 
 Check the connected state at 370px popup width and a 320px viewport with enlarged text: no horizontal scroll, visible labels/focus, mode changes keep their selected value while saving. Tab to Cara kerja; choose Baca & edit otomatis; open Akses perintah, enable Terminal proyek, select two toolchains, then disable it. An error must restore actual server permissions. Check the empty/disconnected state opens the right connection form and success clears the token and collapses it. These checks use dummy local fixtures; authenticated provider acceptance remains separate.
+
+## Appearance, pairing and payload checks
+
+The popup runner covers single-paste code parsing, failed connections, clearing credentials after success, and reopening settings without restoring permissions. Provider fixtures cover expanded request details, code scroll and keyboard focus through panel updates, as well as the brief SENT confirmation. Appearance is saved separately in local storage; request expansion state remains in memory and resets when binding/conversation changes.
+
+Run `node tests/measure-payloads.mjs` to compare actual HTTP read results formatted for provider delivery. The fixture uses generated source files, ephemeral credentials and a temporary workspace. It reports UTF-8 byte counts, not tokens, and deletes its temporary workspace after completion. The server suite verifies that conditional reads preserve current file hashes, changed contents and sensitive-path protections.
+
+Live checks: reopen popup/panel after changing appearance; send a tool result and check the transient Terkirim notice; connect using the code printed by the updated CLI; request a conditional read, then externally edit the file and request another recheck with a new call ID. Confirm new content is returned. Reloaded tabs still start with the actual binding policy, never an appearance-derived permission.
+
+For 2.3, the browser fixtures exercise npm, pytest, Go and Gradle auto execution plus result delivery on all three providers, and confirm installation remains pending. Core/background tests cover disabled/revoked permissions, missing toolchains, legacy policies, unsafe command classifications and per-command failure accounting. Server tests independently reject automatic Git rm/arbitrary runners and execute a generated npm build script in a temporary project. Real toolchain builds may need a timeout longer than the fixture's 30-second default; timeouts still pause and require checking the result.
+
+## Recovery (2.4)
+
+Editor absence/generation and an unavailable send button wait with 1–8 second backoff. Since 2.6.1, transient editor/send readiness waits continue without the former 60-second manual-attention cutoff. An occupied user draft waits without a deadline and resumes when empty; edited/partially inserted bridge drafts and dispatched-but-unconfirmed sends stay manual. The provider suite checks draft recovery and send-button recovery without execution replay on all three providers.
+
+The worker makes at most three recovery attempts after transport failures. `/result` is an authenticated read-only lookup of the exact provider/conversation/request ID and argument fingerprint. Existing results are returned without execution; only an explicit notFound from the same server/workspace permits redispatch with the identical deduplicated ID. A restarted server or unsupported lookup fails closed as uncertain. Network tests cover a lost result, missing request, restarted server and old endpoint. No recovery creates a fresh execution ID.
+
+## Local Git automation (2.5)
+
+Core and worker tests require both routine automation and Git Write for add/commit, including revocation and rejected broad staging/flags. Server integration tests use a temporary repository: explicit add and commit succeed automatically, request replay keeps the same HEAD, Git Write denial is enforced, and a pre-staged sensitive file prevents commit. Browser fixtures exercise automatic add/commit and result delivery on Gemini, ChatGPT and Claude; these fixtures do not mutate a real workspace.
+
+## Invalid request recovery (2.5.1)
+
+Core tests identify raw newlines without repairing or echoing source. Browser fixtures on all three providers verify malformed write requests never execute, automatic feedback stops after two attempts, a valid correction resumes work, and manual feedback is removed from Activity after sending. For visual review, open `/tests/fixtures/gemini.html?visual=1&format=1` on the fixture server.
+
+## Portable local skills (2.6)
+
+`tests/skills.test.mjs` covers standard roots, folded/quoted metadata, duplicate precedence, blocked Impeccable, paging/conditional resource reads, root changes, external symlinks, hardlinks, binary data and traversal. HTTP tests verify token authentication and reads from configured skill roots across all three provider identities while general outside-workspace reads stay blocked. Core/worker tests cover prompt/handoff budgets, Auto-Read, context mismatch and revocation. Browser fixtures exercise automatic list/read/delivery on each provider. The visual fixture `/tests/fixtures/gemini.html?visual=1&skills=1` uses a fake skill bundle; it never reads installed personal skills. Live provider selection/following of skill instructions still requires a real provider smoke test.
+
+## Composer recovery (2.6.1)
+
+`tests/adapter-recovery.html` runs focused adapter tests for all providers: ignored input returns retryable, delayed accepted paste commits once, partial input and user drafts stay untouched, disabled composers wait, and a composer replaced after dispatch is not mistaken for receipt. Browser-controller regression tests cover hidden streaming/disabled editor decoys, a composer replacement before dispatch, and enabling a previously disabled editor, verifying a single tool execution and a single send. A simulated 65-second clock jump checks that readiness waits do not force a manual pause; focusing the page wakes delivery after the clock is restored. Existing uncertain-send and cancellation checks remain active.

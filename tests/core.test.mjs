@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 
 function core() {
   const ctx = vm.createContext({ console, URL, crypto: crypto.webcrypto, TextEncoder, setTimeout, clearTimeout });
-  for (const file of ['providers/registry.js', 'core/protocol.js', 'core/queue.js', 'core/automation.js', 'core/history.js']) {
+  for (const file of ['providers/registry.js', 'core/protocol.js', 'core/connection.js', 'core/queue.js', 'core/command-policy.js', 'core/automation.js', 'core/history.js']) {
     vm.runInContext(fs.readFileSync(new URL(`../extension/${file}`, import.meta.url), 'utf8'), ctx);
   }
   return ctx.ZT;
@@ -26,7 +26,7 @@ test('queue deduplicates by ID, reports altered payloads and invalidates items o
   q.finish(item); assert.equal((await q.add(call, {})).duplicate, true);
   q.reset(); assert.equal(q.current(item), false); assert.ok((await q.add(call, {})).item);
 });
-test('auto policy clamps budget and never automatically executes CLI', () => {
+test('auto policy clamps budget and rejects unspecified commands', () => {
   const z = core(), p = z.normalizePolicy({ autoRead: true, autoEdit: true, autoSend: true, maxSteps: 300 });
   assert.equal(p.autoInsert, true); assert.equal(p.maxSteps, 30);
   assert.equal(z.autoEligible('read_file', p), true); assert.equal(z.autoEligible('run_command', p), false);
@@ -82,4 +82,69 @@ test('repeated edit failures survive intervening reads and pause after three fai
   assert.match(a.record(call, { ok: false }), /gagal 3 kali/);
   a.record(call, { ok: true }); assert.equal(a.record(call, { ok: false }), '');
   a.reset(); assert.equal(a.failures.size, 0);
+});
+
+test('pairing text accepts only a local port/token and never arbitrary URLs or hosts', () => {
+  const z = core(), token = 'a'.repeat(64);
+  assert.equal(z.parseConnection(` ztbridge:v1:43110:${token}\n`).port, 43110);
+  assert.equal(z.parseConnection(`ztbridge:v1:43110:${token}`).token, token);
+  for (const value of [`ztbridge:v1:1023:${token}`, `ztbridge:v1:65536:${token}`, `ztbridge:v1:43110:bad`,
+    `https://example.com/ztbridge:v1:43110:${token}`, `ztbridge:v1:43110:${token}:extra`]) assert.equal(z.parseConnection(value), null);
+});
+
+test('routine commands require an explicit policy and selected toolchain across ecosystems', () => {
+  const z = core(), policy = z.modePolicy('edit'), state = { toolchains: ['node', 'python', 'go', 'gradle'] };
+  const call = (command, args) => ({ tool: 'run_command', args: { command, args } });
+  for (const [command, args] of [['npm', ['run', 'build']], ['npm', ['test', '--', '--runInBand']], ['pytest', ['-q', 'tests']], ['go', ['test', './...']], ['./gradlew', ['build', '--no-daemon']]]) {
+    const c = call(command, args);
+    assert.equal(z.autoEligible(c, policy, state), true, command);
+    assert.equal(z.autoEligible(c, { ...policy, autoTasks: false }, state), false);
+    assert.equal(z.autoEligible(c, policy, { toolchains: [] }), false);
+  }
+  for (const [command, args] of [['npm', ['install']], ['npm', ['run', 'build', '--', '--eval=payload']], ['npm', ['run', 'deploy']], ['npx', ['vite']], ['node', ['build.js']], ['python3', ['script.py']], ['go', ['generate', './...']], ['go', ['test', '-exec=runner', './...']], ['pytest', ['-p', 'plugin']], ['./gradlew', ['build', '--init-script=script.gradle']], ['./gradlew', ['clean', 'build']], ['git', ['add', 'file']], ['git', ['commit', '-m', 'message']], ['git', ['rm', 'file']]]) assert.equal(z.autoEligible(call(command, args), policy, state), false, command + args);
+  assert.equal(z.autoEligible(call('git', ['status', '--short']), z.modePolicy('read'), state), true);
+  assert.equal(z.normalizePolicy({ autoRead: true, autoEdit: true }).autoTasks, false, 'old policies must not gain command execution');
+  const a = new z.Automation();
+  assert.equal(a.record(call('npm', ['run', 'build']), { ok: false }), '');
+  assert.equal(a.record(call('pytest', ['-q']), { ok: false }), '');
+  assert.equal(a.record(call('npm', ['run', 'build']), { ok: false }), '');
+  assert.match(a.record(call('npm', ['run', 'build']), { ok: false }), /gagal 3 kali/);
+});
+
+test('automatic Git add and commit require both routine mode and local Git permission; rm stays manual', () => {
+  const z = core(), p = z.modePolicy('edit'), call = args => ({ tool: 'run_command', args: { command: 'git', args } });
+  for (const args of [['add', 'src/main.js'], ['add', '--', 'README.md'], ['commit', '-m', 'local change']]) {
+    assert.equal(z.autoEligible(call(args), p, { allowGitWrite: true }), true);
+    assert.equal(z.autoEligible(call(args), p, { allowGitWrite: false }), false);
+    assert.equal(z.autoEligible(call(args), z.modePolicy('read'), { allowGitWrite: true }), false);
+  }
+  for (const args of [['add', '.'], ['add', '-A'], ['commit', '-am', 'x'], ['commit', '--amend', '-m', 'x'], ['rm', 'file'], ['push']]) assert.equal(z.autoEligible(call(args), p, { allowGitWrite: true }), false);
+});
+
+ test('malformed request diagnostics identify raw newlines without repairing or echoing source', () => {
+  const z = core();
+  const raw = '{"__agent_bridge__":"v1","id":"bad","tool":"write_file","args":{"content":"secret\ntext"}}';
+  assert.equal(z.parseCall(raw), null);
+  assert.match(z.callFormatError(raw), /baris 1, kolom/);
+  assert(!z.callFormatError(raw).includes('secret'));
+  const fixed = raw.replace('secret\ntext', 'secret\\ntext');
+  assert.equal(z.parseCall(fixed).args.content, 'secret\ntext');
+  assert.match(z.callFormatError('{"__agent_bridge__":"v1",'), /belum lengkap/);
+  assert.match(z.callFormatError('{"__agent_bridge__":"v1"}'), /Struktur/);
+  assert.equal(z.callFormatError('ordinary prose'), null);
+ });
+
+test('skills prompt is compact, excludes blocked skills, preserves manual-only metadata and uses read permissions', () => {
+  const z = core(), skills = Array.from({ length: 50 }, (_, i) => ({ id: `skill-${i.toString(16).padStart(24, '0')}`, name: `skill-${i}`, description: 'A'.repeat(320), manualOnly: i === 0 }));
+  skills.unshift({ id: 'skill-' + 'f'.repeat(24), name: 'impeccable', description: 'blocked' });
+  const prompt = z.promptWithSkills({ ok: true, skills, total: 51 });
+  assert(prompt.length - z.prompt.length < 1900); assert(!prompt.includes('"name":"impeccable"'));
+  assert(prompt.includes('"manualOnly":true')); assert.match(prompt, /list_skills query/);
+  const handoff = z.handoff({ prompt, provider: 'Claude', workspace: 'test', notes: 'N'.repeat(4000), logs: [], turns: [] });
+  assert(handoff.length <= 6200); assert(handoff.includes('=== HANDOFF ==='));
+  for (const tool of ['list_skills', 'read_skill']) {
+    const call = z.parseCall(JSON.stringify({ __agent_bridge__: 'v1', id: 'skill-call', tool, args: {} }));
+    assert(call); assert(z.autoEligible(call, z.modePolicy('read'))); assert(!z.autoEligible(call, z.modePolicy('manual')));
+  }
+  assert.equal(z.promptWithSkills({ ok: false }), z.prompt);
 });

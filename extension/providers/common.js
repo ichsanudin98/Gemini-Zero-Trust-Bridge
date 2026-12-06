@@ -1,5 +1,13 @@
 ZT.createAdapter = (config, doc = document, loc = location) => {
-  const visible = (el) => Boolean(el && el.getBoundingClientRect().width && el.getBoundingClientRect().height && !el.closest('[hidden], [aria-hidden="true"]'));
+  const visible = el => {
+    if (!el?.isConnected || !el.getBoundingClientRect().width || !el.getBoundingClientRect().height || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+    for (let node = el; node?.nodeType === 1; node = node.parentElement) {
+      const style = doc.defaultView.getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return false;
+    }
+    return true;
+  };
+  const enabled = el => visible(el) && !el.disabled && !el.readOnly && !el.closest('[aria-disabled="true"]');
   const first = (selectors) => selectors.flatMap(s => [...doc.querySelectorAll(s)]).find(visible) || null;
   // Quill/ProseMirror represent pasted newlines as paragraphs. innerText can
   // introduce extra paragraph spacing, while textContent drops the newlines.
@@ -17,24 +25,39 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     };
     return read(el).replace(/\r\n/g, '\n');
   };
-  const editor = () => first(config.editors);
+  const editor = () => {
+    const candidates = [...new Set(config.editors.flatMap(selector => [...doc.querySelectorAll(selector)]))]
+      .filter(el => enabled(el) && (el.tagName === 'TEXTAREA' || el.isContentEditable));
+    const focused = doc.activeElement;
+    return candidates.find(el => el === focused || el.contains(focused)) || candidates[0] || null;
+  };
   const sendButton = () => first(config.send)?.closest('button') || first(config.send);
-  const busy = () => Boolean(first(config.stop) || doc.querySelector(config.streaming));
+  const busy = () => Boolean(first(config.stop) || [...doc.querySelectorAll(config.streaming)].some(visible));
   const responseNodes = () => [...doc.querySelectorAll(config.responses)].filter(el => visible(el) && !el.parentElement?.closest(config.responses));
   const userNodes = () => [...doc.querySelectorAll(config.users)].filter(visible);
   const isEditor = (target) => { const el = editor(); return Boolean(el && (el === target || el.contains(target))); };
-  async function insert(value, { requireEmpty = false, cancelled = () => false } = {}) {
+  const normalized = value => value.replace(/\r\n/g, '\n').trim();
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const waitingEditor = (error = 'Menunggu editor siap…', extra = {}) => ({ ok: false, retryable: true, waitKind: 'editor', error, ...extra });
+  async function insert(value, { requireEmpty = false, resumeDraft, cancelled = () => false } = {}) {
     const el = editor();
-    if (cancelled() || !el || busy() || (requireEmpty && text(el).trim())) return { ok: false, error: 'Editor belum siap, konteks berubah, atau ada draft. Gunakan Copy / .txt.' };
-    const before = text(el), expected = before ? `${before}\n${value}` : value;
+    if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+    if (!el || busy()) return waitingEditor(busy() ? 'Menunggu AI selesai menjawab…' : undefined);
+    const before = text(el);
+    // A delayed insertion from our previous attempt may have completed meanwhile.
+    if (resumeDraft && normalized(before) === normalized(resumeDraft)) return { ok: true, draft: normalized(before) };
+    if (requireEmpty && before.trim()) return { ok: false, retryable: true, waitKind: 'draft', error: 'Menunggu draft kamu kosong…' };
+    const expected = before ? `${before}\n${value}` : value;
     el.focus();
+    if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+    if (editor() !== el || busy()) return waitingEditor();
+    if (text(el) !== before) return { ok: false, retryable: true, waitKind: 'draft', error: 'Menunggu draft kamu kosong…' };
     if (el.tagName === 'TEXTAREA') {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      const setter = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLTextAreaElement.prototype, 'value')?.set;
       if (!setter) return { ok: false, error: 'Setter editor tidak tersedia.' };
       setter.call(el, expected);
       el.dispatchEvent(new Event('input', { bubbles: true }));
     } else {
-      // Keep the existing Gemini paste path; verify full content, not only its length.
       const range = doc.createRange(); range.selectNodeContents(el); range.collapse(false);
       const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range);
       let handled = false;
@@ -42,46 +65,72 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
         const transfer = new DataTransfer(); transfer.setData('text/plain', before ? `\n${value}` : value);
         const event = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true });
         el.dispatchEvent(event);
-        await new Promise(r => setTimeout(r, 250));
-        handled = text(el).includes(value);
-      } catch { /* use the browser editing command below */ }
-      if (!handled && !cancelled() && text(el).trim() === before.trim()) {
+        await wait(250);
+        // A provider that consumed paste may commit later; do not insert a second copy.
+        handled = event.defaultPrevented || normalized(text(el)) === normalized(expected);
+      } catch { /* Try the existing browser editing path only on the same untouched editor. */ }
+      if (!handled && !cancelled() && el.isConnected && editor() === el && text(el) === before && !busy()) {
+        // Restore selection after a provider rerender/focus change, without editing another composer.
+        const range = doc.createRange(); range.selectNodeContents(el); range.collapse(false);
+        const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range); el.focus();
         doc.execCommand('insertText', false, before ? `\n${value}` : value);
       }
     }
-    await new Promise(r => setTimeout(r, 150));
-    if (cancelled()) return { ok: false, error: 'Penyisipan dihentikan karena konteks/kebijakan berubah. Periksa draft.' };
-    const actual = text(editor() || el).replace(/\r\n/g, '\n').trim();
-    return actual === expected.replace(/\r\n/g, '\n').trim()
-      ? { ok: true, draft: actual }
-      : { ok: false, error: 'Editor tidak mengonfirmasi teks lengkap. Periksa draft; jangan kirim otomatis.' };
+    // Provider state can commit asynchronously or replace the composer after input.
+    for (let i = 0; i < 8; i++) {
+      await wait(150);
+      if (cancelled()) return { ok: false, error: 'Penyisipan dihentikan karena konteks/kebijakan berubah. Periksa draft.' };
+      const current = editor();
+      if (current && normalized(text(current)) === normalized(expected)) return { ok: true, draft: normalized(expected) };
+      if (current && text(current).trim() && text(current) !== before) return { ok: false, error: 'Draft berubah atau teks hanya masuk sebagian. Periksa draft sebelum melanjutkan.' };
+    }
+    const current = editor();
+    if (!current || text(current) === before || !text(current).trim()) return waitingEditor('Menunggu editor menerima hasil…', { expectedDraft: expected });
+    return { ok: false, error: 'Editor tidak mengonfirmasi teks lengkap. Periksa draft.' };
   }
   async function send(expected, cancelled = () => false) {
-    // Never click while generating, with a changed draft, or after navigation/policy change.
     for (let i = 0; i < 20; i++) {
-      if (cancelled() || busy()) return { ok: false, error: 'Auto-Send dibatalkan atau respons masih berjalan.' };
+      if (cancelled()) return { ok: false, error: 'Auto-Send dibatalkan.' };
+      if (busy()) return waitingEditor('Menunggu AI selesai menjawab…');
       const el = editor(), button = sendButton();
-      if (!el || text(el).trim() !== expected.trim()) return { ok: false, error: 'Draft berubah; Auto-Send dihentikan.' };
-      if (button && !button.disabled && button.getAttribute('aria-disabled') !== 'true') {
+      if (!el) return waitingEditor();
+      if (normalized(text(el)) !== normalized(expected)) {
+        // Before dispatch, an empty replacement editor is safe to refill with the stored result.
+        if (!text(el).trim()) return waitingEditor('Editor dimuat ulang; menyiapkan hasil kembali…', { needsInsert: true });
+        return { ok: false, error: 'Draft berubah; Auto-Send dihentikan.' };
+      }
+      if (button && enabled(button)) {
+        const previousUsers = new WeakSet(userNodes());
         button.click();
-        // A dispatched click is never retried. Observe acceptance instead.
-        for (let j = 0; j < 15; j++) {
-          await new Promise(r => setTimeout(r, 200));
+        // Only a newly observed matching user message confirms acceptance. Empty or
+        // replaced composers and unrelated generation indicators are not receipts.
+        for (let j = 0; j < 30; j++) {
+          await wait(200);
           if (cancelled()) return { ok: false, dispatched: true, error: 'Konteks berubah setelah klik Kirim. Periksa percakapan.' };
-          if (busy() || !(text(editor() || el).trim())) return { ok: true };
+          if (userNodes().some(node => {
+            if (previousUsers.has(node)) return false;
+            const actual = userText(node);
+            if (normalized(actual) === normalized(expected)) return true;
+            // Provider chrome may append copy/action labels to a rendered message.
+            // A matching anchored protocol receipt is authoritative, as in controller reconciliation.
+            const receipt = ZT.resultReceipt?.(actual), wanted = ZT.resultReceipt?.(expected);
+            return Boolean(receipt && wanted && receipt.id === wanted.id && receipt.status === wanted.status
+              && (!receipt.tool || !wanted.tool || receipt.tool === wanted.tool));
+          })) return { ok: true, dispatched: true };
         }
         return { ok: false, dispatched: true, error: 'Klik Kirim sudah dikirim tetapi penerimaan belum terkonfirmasi. Periksa chat; jangan kirim ulang otomatis.' };
       }
-      await new Promise(r => setTimeout(r, 150));
+      await wait(150);
     }
-    return { ok: false, error: 'Tombol Kirim belum siap. Tekan Kirim manual.' };
+    return { ok: false, retryable: true, waitKind: 'send', error: 'Menunggu tombol Kirim siap…' };
   }
+  const userText = node => text(node.querySelector('.query-text') || node).trim();
   return {
     id: config.id, name: config.name,
     capabilities: { scan: true, insert: true, autoSend: true, handoff: true },
     conversationPath: () => loc.pathname,
     editor, isEditor, isGenerating: busy, responseNodes, userNodes,
-    userText: node => text(node.querySelector('.query-text') || node).trim(),
+    userText,
     afterNewUser: (response, oldUsers) => {
       const latest = userNodes().at(-1);
       return Boolean(latest && !oldUsers.has(latest) && (latest.compareDocumentPosition(response) & 4));

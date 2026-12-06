@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 
 function harness() {
-  let storage = {}, listener;
+  let storage = {}, listener, transportHook;
   const tabs = { 1: { id: 1, url: 'https://gemini.google.com/app/one' }, 2: { id: 2, url: 'https://chatgpt.com/c/two' }, 3: { id: 3, url: 'https://claude.ai/chat/three' } };
   const calls = [], ext = 'a'.repeat(32), popup = { id: ext, url: `chrome-extension://${ext}/popup.html` };
   const health = { ok: true, protocolVersion: 2, workspace: 'demo', workspaceId: 'workspace', serverId: 'server', profile: 'strict', toolchains: [], allowedCommands: ['git', 'ls'] };
@@ -16,6 +16,7 @@ function harness() {
   };
   const ctx = vm.createContext({ chrome, crypto, console, URL, AbortController, setTimeout, clearTimeout, fetch: async (url, init) => {
     calls.push({ url, body: JSON.parse(init.body) });
+    if (transportHook) { const intercepted = await transportHook(url, JSON.parse(init.body)); if (intercepted) return { ok: true, json: async () => intercepted }; }
     return { ok: true, json: async () => url.endsWith('/health') || url.endsWith('/config') ? structuredClone(health) : { ok: true, output: 'executed', approvalId: 'preview' } };
   } });
   ctx.importScripts = (...files) => files.forEach(file => vm.runInContext(fs.readFileSync(new URL(`../extension/${file}`, import.meta.url), 'utf8'), ctx));
@@ -24,7 +25,7 @@ function harness() {
   const send = (message, from = popup) => new Promise(resolve => listener(message, from, resolve));
   const connect = id => send({ type: 'CONNECT_SESSION', port: 43110, token: 'b'.repeat(64), bindTabId: id });
   const state = async id => (await send({ type: 'GET_TAB_STATE' }, sender(id))).state;
-  return { send, sender, connect, state, tabs, calls, health, popup };
+  return { send, sender, connect, state, tabs, calls, health, popup, intercept: fn => { transportHook = fn; } };
 }
 
 test('background accepts all three providers, keeps tokens private, refuses content config', async () => {
@@ -103,4 +104,80 @@ test('toolchain updates are forwarded and an old server gives an actionable upgr
   delete h.health.toolchains; await h.connect(2);
   const result = await h.send({ type: 'UPDATE_CONFIG', port: 43110, toolchains: ['go'] });
   assert.equal(result.ok, false); assert.match(result.error, /Restart server/);
+});
+
+test('automatic commands enforce chain permission, task classification, revocation and server marker', async () => {
+  const h = harness(); h.health.toolchains = ['node', 'python', 'go', 'gradle']; await h.connect(1);
+  let c = await h.state(1);
+  const enable = flag => h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: c.bindingId, autoPolicy: { autoRead: true, autoTasks: flag, autoInsert: true, autoSend: true } });
+  await enable(true); c = await h.state(1);
+  const execute = (id, command, args) => h.send({ type: 'EXECUTE_TOOL', context: c, isAuto: true, call: { id, tool: 'run_command', args: { command, args } } }, h.sender(1));
+  for (const [command, args] of [['npm', ['run', 'build']], ['pytest', ['-q']], ['go', ['test', './...']], ['./gradlew', ['build']]]) {
+    assert.equal((await execute(command.replace(/\W/g, ''), command, args)).ok, true, command);
+    assert.equal(h.calls.at(-1).body.isAuto, true);
+  }
+  for (const [command, args] of [['npm', ['install']], ['node', ['test.js']], ['git', ['rm', 'file']]]) assert.equal((await execute('blocked_' + command, command, args)).ok, false);
+  await enable(false); assert.equal((await execute('revoked', 'npm', ['run', 'build'])).ok, false);
+  await enable(true); h.health.toolchains = []; await h.connect(1); c = await h.state(1); await enable(true);
+  assert.equal((await execute('no_chain', 'npm', ['run', 'build'])).ok, false);
+});
+
+test('lost execution response is recovered by lookup without dispatching the mutation again', async () => {
+  const h = harness(); await h.connect(1); const context = await h.state(1); let executions = 0;
+  h.intercept(async url => {
+    if (url.endsWith('/execute')) { executions++; throw new Error('connection dropped'); }
+    if (url.endsWith('/result')) return { ok: true, found: true, result: { ok: true, output: 'already completed' } };
+  });
+  const result = await h.send({ type: 'EXECUTE_TOOL', context, call: { id: 'recover', tool: 'list_files', args: {} } }, h.sender(1));
+  assert.equal(result.output, 'already completed'); assert.equal(executions, 1);
+});
+test('server restart during recovery fails closed instead of repeating an execution', async () => {
+  const h = harness(); await h.connect(1); const context = await h.state(1); let executions = 0;
+  h.intercept(async url => { if (url.endsWith('/execute')) { executions++; h.health.serverId = 'restarted'; throw new Error('lost'); } });
+  const result = await h.send({ type: 'EXECUTE_TOOL', context, call: { id: 'restart', tool: 'list_files', args: {} } }, h.sender(1));
+  assert.equal(result.uncertain, true); assert.equal(executions, 1); assert.match(result.error, /Sesi server berubah/);
+});
+
+test('unknown result after transport loss reuses the exact ID on the same server only', async () => {
+  const h = harness(); await h.connect(1); const context = await h.state(1); let executions = 0;
+  h.intercept(async (url, body) => {
+    if (url.endsWith('/execute')) { assert.equal(body.context.requestId, 'same-request'); if (++executions === 1) throw new Error('not received'); return { ok: true, output: 'received once' }; }
+    if (url.endsWith('/result')) return { ok: false, notFound: true };
+  });
+  const result = await h.send({ type: 'EXECUTE_TOOL', context, call: { id: 'same-request', tool: 'list_files', args: {} } }, h.sender(1));
+  assert.equal(result.ok, true); assert.equal(executions, 2);
+});
+test('unsupported lookup endpoint preserves uncertainty and does not replay', async () => {
+  const h = harness(); await h.connect(1); const context = await h.state(1); let executions = 0;
+  h.intercept(async url => {
+    if (url.endsWith('/execute')) { executions++; throw new Error('lost'); }
+    if (url.endsWith('/result')) return { ok: false, error: 'Endpoint tidak ditemukan.' };
+  });
+  const result = await h.send({ type: 'EXECUTE_TOOL', context, call: { id: 'old-server', tool: 'list_files', args: {} } }, h.sender(1));
+  assert.equal(result.uncertain, true); assert.equal(executions, 1);
+});
+
+test('worker allows automatic add/commit only with both Git Write and routine automation', async () => {
+  const h = harness(); await h.connect(1); let c = await h.state(1);
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: c.bindingId, autoPolicy: { autoTasks: true } });
+  const execute = (id, args) => h.send({ type: 'EXECUTE_TOOL', context: c, isAuto: true, call: { id, tool: 'run_command', args: { command: 'git', args } } }, h.sender(1));
+  assert.equal((await execute('no-write', ['add', 'file.txt'])).ok, false);
+  h.health.allowGitWrite = true; await h.connect(1); c = await h.state(1);
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: c.bindingId, autoPolicy: { autoTasks: true } });
+  assert.equal((await execute('add', ['add', 'file.txt'])).ok, true);
+  assert.equal((await execute('commit', ['commit', '-m', 'local change'])).ok, true);
+  assert.equal((await execute('rm', ['rm', 'file.txt'])).ok, false);
+});
+
+test('skills catalog uses authenticated bound context; skill reads obey Auto-Read and revocation', async () => {
+  const h = harness(); h.health.skills = true; await h.connect(1); const context = await h.state(1);
+  h.intercept((url) => url.endsWith('/skills') ? { ok: true, skills: [], total: 0 } : null);
+  assert.equal((await h.send({ type: 'GET_SKILLS', context }, h.sender(1))).total, 0);
+  assert.equal((await h.send({ type: 'GET_SKILLS', context: { ...context, bindingId: 'other' } }, h.sender(1))).ok, false);
+  const call = { id: 'skill-read', tool: 'read_skill', args: { skillId: 'skill-' + '1'.repeat(24) } };
+  assert.equal((await h.send({ type: 'EXECUTE_TOOL', context, call, isAuto: true }, h.sender(1))).ok, false);
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: context.bindingId, autoPolicy: { autoRead: true } });
+  assert.equal((await h.send({ type: 'EXECUTE_TOOL', context, call, isAuto: true }, h.sender(1))).ok, true);
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: context.bindingId, autoPolicy: {} });
+  assert.equal((await h.send({ type: 'EXECUTE_TOOL', context, call: { ...call, id: 'revoked-skill' }, isAuto: true }, h.sender(1))).ok, false);
 });

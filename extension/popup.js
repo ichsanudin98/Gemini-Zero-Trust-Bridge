@@ -1,10 +1,18 @@
 const $ = id => document.getElementById(id);
 const chainInputs = [...document.querySelectorAll('[data-toolchain]')];
-const autoKeys = ['autoRead', 'autoEdit', 'autoInsert', 'autoSend'];
+const autoKeys = ['autoRead', 'autoEdit', 'autoTasks', 'autoInsert', 'autoSend'];
 const chainNames = { node: 'Node.js', python: 'Python', go: 'Go', gradle: 'Gradle' };
 const legacyChains = { strict: [], web: ['node'], mobile: ['gradle'], go: ['go'], python: ['python'] };
-let activeTabId, isProviderTab = false, currentState = { sessions: {}, autoPolicy: ZT.defaultPolicy() }, saving = false, initialized = false;
-let terminalChoices = [], noticeTimer;
+let activeProviderName = '', activeTabId, isProviderTab = false, currentState = { sessions: {}, autoPolicy: ZT.defaultPolicy() }, saving = false, initialized = false;
+let terminalChoices = [], noticeTimer, appearance = {};
+const appearanceIds = ['customPolicy', 'accessSection', 'advanced'];
+for (const id of appearanceIds) $(id).addEventListener('toggle', () => {
+  if (!initialized) return;
+  appearance[id] = $(id).open;
+  chrome.storage.local.set({ ztPopupAppearance: appearance }).catch(() => {});
+});
+const modeButtons = [...document.querySelectorAll('[data-mode]')];
+const focusMode = () => (modeButtons.find(button => button.getAttribute('aria-pressed') === 'true') || modeButtons[0]).focus();
 async function send(message) {
   try { return await chrome.runtime.sendMessage(message); }
   catch (error) { return { ok: false, error: error.message || 'Ekstensi belum tersedia. Muat ulang popup.' }; }
@@ -22,10 +30,10 @@ function options(select, sessions, placeholder) {
 function render() {
   const session = boundSession(), sessions = Object.values(currentState.sessions).sort((a, b) => a.port - b.port), connected = isProviderTab && Boolean(session);
   const online = connected && session.online, policy = currentPolicy(), mode = ZT.policyMode(policy);
-  $('connectionState').textContent = connected ? session.online ? '● Terhubung' : '○ Server offline' : 'Belum terhubung ke tab ini';
-  $('connectionState').style.color = online ? '#86efac' : '#fcd34d';
-  $('workspaceName').textContent = connected ? session.workspace : 'Hubungkan workspace lokal';
-  $('workspaceMeta').textContent = connected ? `Port ${session.port}${session.dockerMode ? ' · Docker aktif' : ''}` : sessions.length ? 'Pilih koneksi yang tersedia atau hubungkan workspace baru.' : 'Mulai dengan port dan token dari terminal.';
+  $('connectionState').textContent = connected ? session.online ? '● Terhubung' : '○ Server offline' : 'Belum terhubung';
+  $('connectionState').dataset.online = String(Boolean(online));
+  $('workspaceName').textContent = connected ? session.workspace : 'Hubungkan workspace';
+  $('workspaceMeta').textContent = connected ? `Port ${session.port} · ${activeProviderName}${session.dockerMode ? ' · Docker aktif' : ''}` : sessions.length ? 'Pilih koneksi yang tersedia atau hubungkan workspace baru.' : 'Mulai dengan kode koneksi dari terminal.';
   $('notProviderHint').hidden = isProviderTab;
   $('workspacePicker').hidden = !isProviderTab || !sessions.length;
   $('pickerLabel').textContent = connected ? 'Ganti workspace' : 'Pilih workspace';
@@ -33,12 +41,12 @@ function render() {
   $('tabWorkspaceSelect').disabled = saving;
   $('unbind').hidden = !connected; $('unbind').disabled = saving;
   $('workSection').hidden = !connected; $('accessSection').hidden = !connected;
-  $('workMode').value = mode;
-  $('modeDescription').textContent = ZT.workModes[mode]?.description || 'Mengikuti pilihan otomatisasi di bawah. Terminal meminta persetujuan.';
+  for (const button of modeButtons) { button.setAttribute('aria-pressed', String(button.dataset.mode === mode)); button.disabled = !online || saving; }
+  $('modeDescription').textContent = ZT.workModes[mode]?.description || 'Mengikuti pilihan otomatisasi di bawah. Mengikuti izin perintah rutin di bawah.';
   for (const key of autoKeys) { $(key).checked = policy[key]; $(key).disabled = !online || saving; }
-  $('workMode').disabled = !online || saving;
   const loop = currentState.loopStatus;
-  $('loopStatus').textContent = !online ? 'Server offline. Jalankan server lalu buka kembali popup.' : !loop ? 'Status chat belum tersedia. Muat ulang tab provider.' : loop.paused ? `Dijeda: ${loop.reason}` : `Siap menerima permintaan${policy.maxSteps > 0 ? ` · Batas ${policy.maxSteps} langkah` : ''}`;
+  $('loopStatus').dataset.warning = String(!online || !loop || Boolean(loop.paused));
+  $('loopStatus').textContent = !online ? 'Server offline. Jalankan server lalu buka kembali popup.' : !loop ? 'Status chat belum tersedia. Muat ulang tab provider.' : loop.paused ? `Dijeda: ${loop.reason}` : loop.waiting ? loop.waiting : `Siap menerima permintaan${policy.maxSteps > 0 ? ` · Batas ${policy.maxSteps} langkah` : ''}`;
   if (!$('maxSteps').querySelector(`option[value="${policy.maxSteps}"]`)) $('maxSteps').append(new Option(`${policy.maxSteps} langkah`, policy.maxSteps));
   $('maxSteps').value = String(policy.maxSteps); $('maxSteps').disabled = !online || saving;
   const chains = session?.toolchains || legacyChains[session?.profile] || [];
@@ -50,7 +58,7 @@ function render() {
   $('accessControls').disabled = !online || saving;
   $('terminalEnabled').disabled = !online || saving || !supportsChains;
   for (const input of chainInputs) input.disabled = !online || saving || !supportsChains;
-  $('accessSummary').textContent = chains.length ? `· ${chains.map(name => chainNames[name]).join(', ')}` : '· File & Git';
+  $('accessSummary').textContent = chains.length ? `${chains.map(name => chainNames[name]).join(', ')}` : 'File & Git';
   $('accessHint').textContent = !supportsChains && connected ? 'Restart server lalu hubungkan kembali untuk memilih beberapa toolchain.' : session?.dockerMode ? 'Perintah dijalankan dalam Docker.' : '';
   $('policyInfo').textContent = session ? `Perintah: ${(session.allowedCommands || []).join(', ')}. Git: ${session.allowGitWrite ? 'perubahan lokal diizinkan' : 'baca saja'}. Docker: ${session.dockerMode ? 'aktif' : 'mati'}.` : '';
   options($('forgetSession'), sessions); $('forgetSession').disabled = saving || !sessions.length;
@@ -58,10 +66,11 @@ function render() {
   $('connect').disabled = saving;
   $('connectLabel').textContent = sessions.length ? '+ Hubungkan workspace lain' : 'Hubungkan workspace';
   if (!sessions.length) $('connectPanel').open = true;
-  if (!initialized) { $('connectPanel').open = !sessions.length; $('workspacePicker').open = !connected && sessions.length > 0; $('customPolicy').open = mode === 'custom'; initialized = true; }
+  if (!initialized) { $('connectPanel').open = !sessions.length; $('workspacePicker').open = !connected && sessions.length > 0; for (const id of appearanceIds) $(id).open = typeof appearance[id] === 'boolean' ? appearance[id] : id === 'customPolicy' && mode === 'custom'; initialized = true; }
 }
 async function refresh({ suggestPort = false } = {}) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  activeProviderName = ZT.providerFor(tab?.url)?.name || '';
   activeTabId = tab?.id; isProviderTab = Boolean(ZT.providerFor(tab?.url));
   const result = await send({ type: 'GET_POPUP_STATE', activeTabId: isProviderTab ? activeTabId : null });
   if (!result.ok) { feedback(result.error || 'Koneksi belum bisa dimuat. Buka kembali popup.'); return false; }
@@ -95,11 +104,9 @@ async function setAccess(chains = selectedChains()) {
   const data = Array.isArray(boundSession()?.toolchains) ? { toolchains: chains } : {};
   await mutate({ type: 'UPDATE_CONFIG', port: currentState.boundPort, ...data, allowGitWrite }, 'accessBadge');
 }
-$('workMode').addEventListener('change', () => {
-  const mode = $('workMode').value;
-  $('customPolicy').open = mode === 'custom';
-  if (mode === 'custom') { $('autoRead').focus(); return; }
-  setPolicy(ZT.modePolicy(mode, currentPolicy().maxSteps));
+for (const button of modeButtons) button.addEventListener('click', () => {
+  $('customPolicy').open = false;
+  setPolicy(ZT.modePolicy(button.dataset.mode, currentPolicy().maxSteps));
 });
 for (const key of autoKeys) $(key).addEventListener('change', () => {
   if (key === 'autoSend' && $('autoSend').checked) $('autoInsert').checked = true;
@@ -119,16 +126,26 @@ for (const input of chainInputs) input.addEventListener('change', () => setAcces
 $('allowGitWrite').addEventListener('change', () => setAccess(terminalChoices));
 $('tabWorkspaceSelect').addEventListener('change', async () => {
   if (!$('tabWorkspaceSelect').value) return;
-  if (await mutate({ type: 'BIND_TAB', tabId: activeTabId, port: Number($('tabWorkspaceSelect').value) })) { $('workspacePicker').open = false; $('workMode').focus(); }
+  if (await mutate({ type: 'BIND_TAB', tabId: activeTabId, port: Number($('tabWorkspaceSelect').value) })) { $('workspacePicker').open = false; focusMode(); }
 });
 $('unbind').addEventListener('click', () => mutate({ type: 'BIND_TAB', tabId: activeTabId, port: null }));
+$('connectionCode').addEventListener('input', () => {
+  const parsed = ZT.parseConnection($('connectionCode').value);
+  $('connectionHint').textContent = parsed ? `Port ${parsed.port} terdeteksi. Klik Hubungkan untuk melanjutkan.` : 'Port dan token dibaca otomatis. Token hanya disimpan selama sesi browser.';
+});
 $('connectForm').addEventListener('submit', async event => {
   event.preventDefault();
-  const token = $('token').value.trim(), port = Number($('port').value);
-  if (!token) { feedback('Masukkan token sesi dari terminal.'); $('token').focus(); return; }
+  const code = $('connectionCode').value.trim(), parsed = ZT.parseConnection(code);
+  if (code && !parsed) { feedback('Kode koneksi tidak valid. Salin ulang kode ztbridge:v1 dari terminal.'); $('connectionCode').focus(); return; }
+  const token = parsed?.token || $('token').value.trim(), port = parsed?.port || Number($('port').value);
+  if (!token) { feedback('Tempel kode koneksi dari terminal, atau isi port dan token secara terpisah.'); ($('manualConnection').open ? $('token') : $('connectionCode')).focus(); return; }
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(token)) {
+    feedback('Port harus 1024–65535 dan token harus 64 karakter dari terminal.'); $('manualConnection').open = true;
+    (!Number.isInteger(port) || port < 1024 || port > 65535 ? $('port') : $('token')).focus(); return;
+  }
   if (await mutate({ type: 'CONNECT_SESSION', port, token, bindTabId: isProviderTab ? activeTabId : null })) {
-    $('token').value = ''; $('connectPanel').open = false; await refresh({ suggestPort: true });
-    if (isProviderTab) $('workMode').focus();
+    $('token').value = ''; $('connectionCode').value = ''; $('connectionHint').textContent = 'Port dan token dibaca otomatis. Token hanya disimpan selama sesi browser.'; $('connectPanel').open = false; await refresh({ suggestPort: true });
+    if (isProviderTab) focusMode();
   }
 });
 $('copyId').addEventListener('click', async () => {
@@ -137,4 +154,7 @@ $('copyId').addEventListener('click', async () => {
 });
 $('forget').addEventListener('click', () => mutate({ type: 'WIPE_SESSION', port: $('forgetSession').value }));
 $('wipeAll').addEventListener('click', () => mutate({ type: 'WIPE_SESSION', port: 'ALL' }));
-refresh({ suggestPort: true }).catch(error => feedback(error.message));
+(async () => {
+  try { appearance = (await chrome.storage.local.get('ztPopupAppearance')).ztPopupAppearance || {}; } catch { /* Appearance never blocks connection. */ }
+  await refresh({ suggestPort: true });
+})().catch(error => feedback(error.message));

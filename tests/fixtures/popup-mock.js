@@ -8,6 +8,7 @@
     loopStatus: { paused: scenario === 'paused', reason: scenario === 'paused' ? 'Draft belum kosong.' : '' } };
   let failure = null;
   globalThis.chrome = {
+    storage: { local: { get: async key => ({ [key]: structuredClone(parent.popupAppearanceFixture?.[key]) }), set: async data => { parent.popupAppearanceFixture = { ...parent.popupAppearanceFixture, ...structuredClone(data) }; } } },
     tabs: { query: async () => [{ id: 1, url: scenario === 'unsupported' ? 'https://example.com/' : 'https://gemini.google.com/app/popup-test' }] },
     runtime: { id: 'a'.repeat(32), sendMessage: async message => {
       calls.push(structuredClone(message));

@@ -1,4 +1,4 @@
-importScripts('providers/registry.js', 'core/protocol.js', 'core/automation.js');
+importScripts('providers/registry.js', 'core/protocol.js', 'core/command-policy.js', 'core/automation.js');
 chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
 
 const STORE = 'bridgeV2';
@@ -23,7 +23,7 @@ async function callServer(session, route, body = {}) {
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.token}` }, body: JSON.stringify(body) });
     const data = await res.json();
     return { ...data, ok: Boolean(res.ok && data.ok) };
-  } catch (err) { return { ok: false, uncertain: route === '/execute', error: `Server :${session.port}: ${err.name === 'AbortError' ? 'timeout; periksa hasil dengan ID yang sama' : err.message}` }; }
+  } catch (err) { return { ok: false, uncertain: route === '/execute', transportError: true, error: `Server :${session.port}: ${err.name === 'AbortError' ? 'timeout; periksa hasil dengan ID yang sama' : err.message}` }; }
   finally { clearTimeout(timer); }
 }
 function conversation(sender, url) {
@@ -36,7 +36,7 @@ function conversation(sender, url) {
 function stateFor(store, sender, url) {
   const conv = conversation(sender, url), binding = store.bindings[String(sender.tab.id)], s = binding && store.sessions[binding.port];
   return { ...conv, bound: Boolean(s), ...(s ? { port: s.port, workspace: s.workspace, workspaceId: s.workspaceId, serverId: s.serverId,
-    profile: s.profile, toolchains: s.toolchains, allowGitWrite: s.allowGitWrite, dockerMode: s.dockerMode, bindingId: binding.id } : {}),
+    skills: Boolean(s.skills), profile: s.profile, toolchains: s.toolchains, allowGitWrite: s.allowGitWrite, dockerMode: s.dockerMode, bindingId: binding.id } : {}),
     autoPolicy: binding?.policy || ZT.defaultPolicy(), policyRevision: binding?.policyRevision || null };
 }
 function scope(context) { return `${context.workspaceId}:${context.provider}:${context.conversationId}`; }
@@ -167,6 +167,7 @@ async function handle(msg, sender) {
     await updateStore(store => { delete store.budgets[`${state.bindingId}:${state.conversationId}`]; });
     return { ok: true };
   }
+  if (msg.type === 'GET_SKILLS') return session.skills ? callServer(session, '/skills') : { ok: false, error: 'Restart server terbaru untuk skills lokal.' };
   if (msg.type === 'GET_HISTORY') return { ok: true, history: (await getStore()).histories[scope(state)] || { seen: [], logs: [], notes: '', logEpoch: 0 } };
   if (msg.type === 'SAVE_HISTORY') {
     if (!Array.isArray(msg.seen) || !Array.isArray(msg.logs) || JSON.stringify(msg).length > 900000) throw new Error('Riwayat terlalu besar/tidak valid.');
@@ -192,10 +193,10 @@ async function handle(msg, sender) {
     const call = ZT.parseCall(JSON.stringify({ __agent_bridge__: 'v1', ...msg.call }));
     if (!call) throw new Error('Tool call tidak valid.');
     if (msg.isAuto) {
-      if (!ZT.autoEligible(call.tool, state.autoPolicy)) throw new Error('Tool tidak diizinkan otomatis; CLI selalu manual.');
+      if (!ZT.autoEligible(call, state.autoPolicy, state)) throw new Error('Tool atau perintah ini belum diizinkan otomatis.');
       await updateStore(store => {
         const binding = store.bindings[sender.tab.id];
-        if (binding?.id !== state.bindingId || !ZT.autoEligible(call.tool, binding.policy)) throw new Error('Auto-Allow telah dimatikan.');
+        if (binding?.id !== state.bindingId || !ZT.autoEligible(call, binding.policy, store.sessions[binding.port])) throw new Error('Auto-Allow telah dimatikan.');
         const key = `${state.bindingId}:${state.conversationId}`, budget = store.budgets[key] || { ids: [] };
         if (!budget.ids.includes(call.id)) {
           if (binding.policy.maxSteps > 0 && budget.ids.length >= binding.policy.maxSteps) throw new Error('Batas langkah otomatis tercapai. Resume secara manual.');
@@ -206,8 +207,33 @@ async function handle(msg, sender) {
     }
     // Recheck after async storage/network boundaries before dispatch.
     await tabContext(sender, msg.context);
-    return callServer(session, msg.type === 'PREVIEW_TOOL' ? '/preview' : '/execute', { tool: call.tool, args: call.args, approvalId: msg.approvalId,
-      context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: call.id } });
+    const route = msg.type === 'PREVIEW_TOOL' ? '/preview' : '/execute';
+    const body = { tool: call.tool, args: call.args, isAuto: Boolean(msg.isAuto), approvalId: msg.approvalId,
+      context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: call.id } };
+    let result = await callServer(session, route, body), recoverExisting = route === '/execute';
+    for (let attempt = 0; result.transportError && attempt < 3; attempt++) {
+      try { await chrome.tabs.sendMessage(sender.tab.id, { type: 'BRIDGE_RECOVERY_WAIT', context: state,
+        reason: recoverExisting ? 'Memeriksa hasil dan koneksi bridge…' : 'Mencoba koneksi bridge kembali…' }); } catch { /* UI may be closed. */ }
+      await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt));
+      await tabContext(sender, msg.context);
+      const health = await callServer(session, '/health');
+      if (!health.ok) { if (health.transportError) continue; return { ...health, uncertain: route === '/execute' }; }
+      if (health.serverId !== session.serverId || health.workspaceId !== session.workspaceId) return { ok: false, uncertain: route === '/execute', error: 'Sesi server berubah. Hubungkan ulang; request tidak diulang.' };
+      if (recoverExisting) {
+        const lookup = await callServer(session, '/result', body);
+        if (lookup.transportError) { result = lookup; continue; }
+        if (lookup.found && lookup.result) return lookup.result;
+        if (!lookup.notFound) return { ok: false, uncertain: true, error: lookup.error || 'Status request belum dapat dipastikan. Periksa hasil.' };
+      }
+      // Missing ID on the same server is safe to dispatch with that exact ID;
+      // concurrent/late originals still share the server's deduplicated promise.
+      const latest = await tabContext(sender, msg.context);
+      if (msg.isAuto && !ZT.autoEligible(call, latest.state.autoPolicy, latest.session)) return { ok: false, uncertain: route === '/execute', error: 'Otomatisasi dimatikan; request tidak dikirim ulang.' };
+      await tabContext(sender, msg.context);
+      result = await callServer(session, route, body);
+    }
+    if (result.transportError && route === '/execute') result.uncertain = true;
+    return result;
   }
   throw new Error('Tipe pesan tidak dikenal.');
 }

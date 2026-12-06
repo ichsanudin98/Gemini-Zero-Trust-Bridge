@@ -12,7 +12,7 @@ const server = http.createServer((req, res) => {
   }
   const file = path.resolve(root, `.${decodeURIComponent(pathname)}`);
   if (!file.startsWith(root) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); return res.end(); }
-  res.writeHead(200, { 'Content-Type': file.endsWith('.html') ? 'text/html' : file.endsWith('.js') ? 'text/javascript' : 'text/plain', 'Cache-Control': 'no-store' });
+  res.writeHead(200, { 'Content-Type': file.endsWith('.html') ? 'text/html' : file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : file.endsWith('.ttf') ? 'font/ttf' : file.endsWith('.png') ? 'image/png' : 'text/plain', 'Cache-Control': 'no-store' });
   fs.createReadStream(file).pipe(res);
 });
 server.listen(43199, '127.0.0.1', () => console.log('Browser tests: http://127.0.0.1:43199/tests/browser-tests.html'));

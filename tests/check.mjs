@@ -16,7 +16,7 @@ function walk(dir) {
 }
 for (const dir of ['server', 'extension', 'tests']) walk(path.join(root, dir));
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'extension/manifest.json')));
-for (const file of [...manifest.content_scripts.flatMap(s => s.js), manifest.background.service_worker, manifest.action.default_popup,
+for (const file of [...manifest.content_scripts.flatMap(s => [...s.js, ...(s.css || [])]), manifest.background.service_worker, manifest.action.default_popup,
   ...Object.values(manifest.icons || {}), ...Object.values(manifest.action.default_icon || {})]) {
   if (!fs.existsSync(path.join(root, 'extension', file))) throw new Error(`Missing manifest file: ${file}`);
 }

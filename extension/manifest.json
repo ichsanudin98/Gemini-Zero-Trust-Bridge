@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Zero Trust Bridge",
-  "version": "2.1.0",
+  "version": "2.6.1",
   "description": "Bridge workspace lokal untuk Gemini, ChatGPT, dan Claude: approval, preview diff, multi-workspace dan Auto-Allow per tab.",
   "permissions": [
     "storage",
@@ -37,6 +37,7 @@
         "providers/registry.js",
         "core/protocol.js",
         "core/queue.js",
+        "core/command-policy.js",
         "core/automation.js",
         "core/history.js",
         "providers/common.js",
@@ -46,7 +47,10 @@
         "ui/widget.js",
         "content.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "css": [
+        "ui/fonts.css"
+      ]
     }
   ],
   "icons": {
@@ -54,5 +58,18 @@
     "32": "icons/icon-32.png",
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
-  }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "ui/fonts/*.ttf",
+        "icons/icon-48.png"
+      ],
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://claude.ai/*"
+      ]
+    }
+  ]
 }

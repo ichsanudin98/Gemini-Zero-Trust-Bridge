@@ -1,13 +1,15 @@
 import http from 'node:http';
+import '../extension/core/command-policy.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { workspace, hash, diff } from './lib/workspace.mjs';
+import { skillLibrary, defaultSkillRoots } from './lib/skills.mjs';
 import { commands, PROFILES, TOOLCHAINS, PROFILE_CHAINS, allowedCommands } from './lib/commands.mjs';
 
-const TOOLS = new Set(['list_files', 'read_file', 'search_text', 'patch_file', 'write_file', 'run_command']);
+const TOOLS = new Set(['list_files', 'read_file', 'search_text', 'patch_file', 'write_file', 'run_command', 'list_skills', 'read_skill']);
 const EDITS = new Set(['patch_file', 'write_file']);
 const PROVIDERS = new Set(['gemini', 'chatgpt', 'claude']);
 const MAX_BODY = 2 * 1024 * 1024;
@@ -32,8 +34,9 @@ function resultPage(items, bounds, scanLimited) {
     warning: (scanLimited || offsetLimited) && nextOffset === null ? '\n[Batas pemindaian tercapai; persempit dir/query.]' : '' };
 }
 
-export function createBridge({ workspacePath, extensionIds, port = 43110, dockerImage = null, log = console.log, commandTimeout = 30000 } = {}) {
+export function createBridge({ workspacePath, extensionIds, port = 43110, dockerImage = null, log = console.log, commandTimeout = 30000, skillsRoots } = {}) {
   const ws = workspace(workspacePath);
+  const skills = skillLibrary({ workspacePath: ws.root, roots: skillsRoots });
   if (!extensionIds?.length || extensionIds.some(id => !/^[a-p]{32}$/.test(id))) throw new Error('Extension ID harus 32 karakter a-p.');
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Port tidak valid.');
   const serverId = crypto.randomUUID();
@@ -45,7 +48,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
   // Never evict execution IDs: at capacity fail closed until server restart.
   const requests = new Map(), previews = new Map();
   const status = () => ({ ok: true, protocolVersion: 2, workspace: path.basename(ws.root), workspaceId: ws.id, serverId,
-    profile, toolchains: [...toolchains], allowGitWrite, allowedCommands: allowedCommands({ toolchains }), dockerMode: Boolean(dockerImage) });
+    skills: true, profile, toolchains: [...toolchains], allowGitWrite, allowedCommands: allowedCommands({ toolchains }), dockerMode: Boolean(dockerImage) });
   const audit = (event, detail) => log(`[${new Date().toISOString()}] ${event} ${JSON.stringify(detail)}`);
   function validateCall(body) {
     if (!TOOLS.has(body.tool) || !object(body.args)) throw new Error('Tool atau args tidak valid.');
@@ -69,6 +72,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
   }
   async function execute(body) {
     const context = validateCall(body);
+    if (body.isAuto && body.tool === 'run_command' && ZT.commandKind(body) === 'manual') throw new Error('Perintah ini memerlukan persetujuan manual.');
     const requestKey = `${context.provider}:${context.conversationId}:${context.requestId}`;
     const fingerprint = hash(JSON.stringify({ tool: body.tool, args: body.args }));
     if (requests.has(requestKey)) {
@@ -83,6 +87,16 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
         let output, extra = {};
         const args = body.args;
         switch (body.tool) {
+          case 'list_skills': {
+            const catalog = skills.list(args);
+            output = JSON.stringify(catalog); extra.page = catalog.page;
+            break;
+          }
+          case 'read_skill': {
+            const result = skills.read(args);
+            output = result.output; extra = { ...result }; delete extra.output;
+            break;
+          }
           case 'list_files': {
             const depth = Math.min(Math.max(Math.floor(Number(args.depth)) || 2, 1), 4);
             const bounds = pageBounds(args, 50, 250);
@@ -97,6 +111,12 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
             const end = Math.min(lines.length, start + 399, Math.max(start, Math.floor(Number(args.endLine)) || start + 249));
             if (args.numbered !== undefined && typeof args.numbered !== 'boolean') throw new Error('numbered harus boolean.');
             extra.fileHash = hash(text);
+            if (args.knownHash !== undefined && (typeof args.knownHash !== 'string' || !/^[a-f0-9]{64}$/.test(args.knownHash))) throw new Error('knownHash harus SHA256 dari hasil baca sebelumnya.');
+            if (args.knownHash === extra.fileHash) {
+              extra.unchanged = true;
+              output = `[${args.filePath} SHA256:${extra.fileHash}]\nTidak berubah. Gunakan isi yang sudah tersedia dalam konteks. Untuk bagian yang belum dibaca, baca tanpa knownHash.`;
+              break;
+            }
             output = `[${args.filePath}:${start}-${end}/${lines.length} SHA256:${extra.fileHash}]\n`
               + lines.slice(start - 1, end).map((line, i) => args.numbered ? `${start + i}: ${line}` : line).join('\n')
               + (end < lines.length ? `\n[next startLine=${end + 1}]` : '');
@@ -174,6 +194,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
       try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); }
       catch { return send(res, 400, { ok: false, error: 'JSON tidak valid.' }); }
       if (!object(body)) return send(res, 400, { ok: false, error: 'Body harus object.' });
+      if (req.url === '/skills') return send(res, 200, { ok: true, ...skills.list(body) });
       if (req.url === '/health') return send(res, 200, status());
       if (req.url === '/config') {
         if ((body.profile !== undefined && (typeof body.profile !== 'string' || !Object.hasOwn(PROFILES, body.profile))) || (body.allowGitWrite !== undefined && typeof body.allowGitWrite !== 'boolean')) return send(res, 400, { ok: false, error: 'Konfigurasi tidak valid.' });
@@ -188,6 +209,12 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
         return send(res, 200, status());
       }
       if (req.url === '/preview') return send(res, 200, preview(body));
+      if (req.url === '/result') {
+        const c = validateCall(body), prior = requests.get(`${c.provider}:${c.conversationId}:${c.requestId}`);
+        if (!prior) return send(res, 200, { ok: false, notFound: true, error: 'ID belum diterima server.' });
+        if (prior.fingerprint !== hash(JSON.stringify({ tool: body.tool, args: body.args }))) throw new Error('ID permintaan tidak cocok.');
+        return send(res, 200, { ok: true, found: true, result: await prior.promise });
+      }
       if (req.url === '/execute') return send(res, 200, await execute(body));
       return send(res, 404, { ok: false, error: 'Endpoint tidak ditemukan.' });
     } catch (err) { send(res, 400, { ok: false, error: err.message }); }
@@ -207,13 +234,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   const get = (flag, fallback = null) => { const i = process.argv.indexOf(flag); return i < 0 ? fallback : process.argv[i + 1]; };
   try {
     const root = get('--workspace'), ids = get('--ext-id');
-    if (!root || !ids) throw new Error('Usage: node server/server.mjs --workspace <PATH> --ext-id <ID[,ID]> [--port 43110] [--docker IMAGE]');
-    const bridge = createBridge({ workspacePath: root.replace(/^~(?=$|[/\\])/, os.homedir()), extensionIds: ids.split(',').map(x => x.trim()).filter(Boolean),
-      port: Number(get('--port', '43110')), dockerImage: get('--docker') });
+    if (!root || !ids) throw new Error('Usage: node server/server.mjs --workspace <PATH> --ext-id <ID[,ID]> [--port 43110] [--docker IMAGE] [--skills-dir PATH]');
+    const workspacePath = root.replace(/^~(?=$|[/\\])/, os.homedir()), extraSkills = [];
+    for (let i = 2; i < process.argv.length; i++) if (process.argv[i] === '--skills-dir') {
+      const dir = process.argv[++i];
+      if (!dir || dir.startsWith('--')) throw new Error('--skills-dir memerlukan path direktori.');
+      extraSkills.push(path.resolve(dir.replace(/^~(?=$|[/\\])/, os.homedir())));
+    }
+    const bridge = createBridge({ workspacePath, extensionIds: ids.split(',').map(x => x.trim()).filter(Boolean),
+      port: Number(get('--port', '43110')), dockerImage: get('--docker'),
+      skillsRoots: extraSkills.length ? [...defaultSkillRoots(workspacePath), ...extraSkills] : undefined });
     const address = await bridge.listen();
     let stopping = false;
     const stop = async () => { if (stopping) return; stopping = true; await bridge.close(); };
     process.once('SIGTERM', stop); process.once('SIGINT', stop);
-    console.log(`\nZERO TRUST BRIDGE v2 AKTIF\n  Bind       : http://127.0.0.1:${address.port}\n  Workspace  : ${fs.realpathSync(root.replace(/^~(?=$|[/\\])/, os.homedir()))}\n  Default    : strict | git READ-ONLY\n  Docker     : ${get('--docker') || 'OFF (build tools execute trusted project code on host)'}\n  Token      : ${bridge.token}\n`);
+    console.log(`\nZERO TRUST BRIDGE v2 AKTIF\n  Bind       : http://127.0.0.1:${address.port}\n  Workspace  : ${fs.realpathSync(root.replace(/^~(?=$|[/\\])/, os.homedir()))}\n  Default    : strict | git READ-ONLY\n  Docker     : ${get('--docker') || 'OFF (build tools execute trusted project code on host)'}\n  Token      : ${bridge.token}\n  Koneksi    : ztbridge:v1:${address.port}:${bridge.token}\n`);
   } catch (err) { console.error(err.message); process.exitCode = 1; }
 }

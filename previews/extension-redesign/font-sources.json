@@ -1,0 +1,5 @@
+{
+  "sans": "https://github.com/IBM/plex",
+  "mono": "https://github.com/JetBrains/JetBrainsMono",
+  "delivery": "Embedded for this offline preview via Google Fonts CSS. No font requests at preview runtime."
+}

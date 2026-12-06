@@ -9,14 +9,14 @@ import { createBridge } from '../server/server.mjs';
 import { hash } from '../server/lib/workspace.mjs';
 import { run } from '../server/lib/commands.mjs';
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'zt-test-')), root = path.join(temp, 'project');
   fs.mkdirSync(root); fs.mkdirSync(path.join(temp, 'outside'));
   fs.writeFileSync(path.join(root, 'sample.txt'), 'alpha\nbeta\n'); fs.writeFileSync(path.join(root, '.env'), 'DUMMY=1');
   fs.writeFileSync(path.join(temp, 'outside', 'marker.txt'), 'outside dummy');
   fs.symlinkSync(path.join(temp, 'outside'), path.join(root, 'escape'));
   fs.symlinkSync(path.join(temp, 'outside', 'missing'), path.join(root, 'dangling'));
-  const bridge = createBridge({ workspacePath: root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {} });
+  const bridge = createBridge({ workspacePath: root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, ...options });
   const { port } = await bridge.listen();
   t.after(async () => { bridge.server.closeAllConnections(); await new Promise(resolve => bridge.server.close(resolve)); fs.rmSync(temp, { recursive: true, force: true }); });
   let id = 0;
@@ -163,4 +163,88 @@ test('toolchain capabilities combine, revoke, validate atomically and preserve l
   assert.equal((await f.execute('run_command', { command: 'node', args: ['tool.mjs'] })).ok, false);
   result = await f.post('/config', { profile: 'web' }); assert.deepEqual(result.toolchains, ['node']);
   assert.equal((await f.post('/config', { profile: 'web', toolchains: ['python'] })).status, 400);
+});
+
+test('conditional reads revalidate file bytes, preserve changed content, and keep path protections', async t => {
+  const f = await fixture(t), filePath = 'sample.txt';
+  const first = await f.execute('read_file', { filePath });
+  const same = await f.execute('read_file', { filePath, knownHash: first.fileHash });
+  assert.equal(same.unchanged, true); assert.equal(same.fileHash, first.fileHash);
+  assert.doesNotMatch(same.output, /alpha/); assert.match(same.output, /tanpa knownHash/);
+  fs.writeFileSync(path.join(f.root, filePath), 'changed\n```js\nconst x = 1;\n```');
+  const changed = await f.execute('read_file', { filePath, knownHash: first.fileHash });
+  assert.notEqual(changed.fileHash, first.fileHash); assert.notEqual(changed.unchanged, true);
+  assert.match(changed.output, /changed\n```js\nconst x = 1;\n```/);
+  const explicit = await f.execute('read_file', { filePath, startLine: 3, endLine: 3 });
+  assert.match(explicit.output, /const x = 1;/);
+  for (const target of ['.env', '../outside/marker.txt', 'escape/marker.txt']) assert.equal((await f.execute('read_file', { filePath: target, knownHash: first.fileHash })).ok, false);
+  assert.equal((await f.execute('read_file', { filePath, knownHash: 'bad' })).ok, false);
+});
+
+test('server refuses automatic Git rm and arbitrary runners independently of the UI', async t => {
+  const f = await fixture(t);
+  for (const [command, args] of [['git', ['rm', 'sample.txt']], ['npm', ['install']], ['python3', ['sample.txt']], ['go', ['generate', './...']], ['./gradlew', ['clean']]]) {
+    const res = await f.post('/execute', { ...f.call('run_command', { command, args }), isAuto: true });
+    assert.equal(res.ok, false); assert.match(res.error, /persetujuan/);
+  }
+  const status = await f.post('/execute', { ...f.call('run_command', { command: 'ls', args: [] }), isAuto: true });
+  assert.equal(status.ok, true);
+  const chain = await f.post('/execute', { ...f.call('run_command', { command: 'npm', args: ['run', 'build'] }), isAuto: true });
+  assert.equal(chain.ok, false); assert.match(chain.error, /toolchain/);
+});
+
+test('approved routine npm build executes automatically while installation stays manual', async t => {
+  if (spawnSync('npm', ['--version']).status !== 0) return t.skip('npm not installed');
+  const f = await fixture(t);
+  fs.writeFileSync(path.join(f.root, 'package.json'), JSON.stringify({ scripts: { build: `node -e "process.stdout.write('routine-build-ok')"` } }));
+  await f.post('/config', { toolchains: ['node'] });
+  const built = await f.post('/execute', { ...f.call('run_command', { command: 'npm', args: ['run', 'build'] }), isAuto: true });
+  assert.equal(built.ok, true, built.error); assert.match(built.output, /routine-build-ok/);
+  const denied = await f.post('/execute', { ...f.call('run_command', { command: 'npm', args: ['install'] }), isAuto: true });
+  assert.equal(denied.ok, false); assert.match(denied.error, /persetujuan manual/);
+});
+
+test('result lookup never executes an unknown request and returns the stored result without replay', async t => {
+  const f = await fixture(t), call = f.call('write_file', { filePath: 'lookup.txt', content: 'one', expectedHash: 'missing' });
+  const missing = await f.post('/result', call); assert.equal(missing.notFound, true);
+  assert.equal(fs.existsSync(path.join(f.root, 'lookup.txt')), false);
+  const preview = await f.post('/preview', call);
+  const executed = await f.post('/execute', { ...call, approvalId: preview.approvalId }); assert.equal(executed.ok, true);
+  fs.writeFileSync(path.join(f.root, 'lookup.txt'), 'external edit');
+  const stored = await f.post('/result', call); assert.equal(stored.found, true); assert.equal(stored.result.output, executed.output);
+  assert.equal(fs.readFileSync(path.join(f.root, 'lookup.txt'), 'utf8'), 'external edit');
+  assert.equal((await f.post('/result', { ...call, args: { ...call.args, content: 'other' } })).ok, false);
+});
+
+test('automatic local Git add/commit honor Git Write, explicit files, secret checks and request dedup', async t => {
+  const f = await fixture(t); f.git('init', '-q'); f.git('config', 'user.name', 'Fixture'); f.git('config', 'user.email', 'fixture@example.test');
+  const add = f.call('run_command', { command: 'git', args: ['add', 'sample.txt'] });
+  assert.equal((await f.post('/execute', { ...add, isAuto: true })).ok, false);
+  await f.post('/config', { allowGitWrite: true });
+  const added = await f.post('/execute', { ...f.call('run_command', { command: 'git', args: ['add', '--', 'sample.txt'] }), isAuto: true });
+  assert.equal(added.ok, true, added.error);
+  for (const args of [['add', '.'], ['add', '-A'], ['add', '.env'], ['rm', 'sample.txt'], ['push']]) assert.equal((await f.post('/execute', { ...f.call('run_command', { command: 'git', args }), isAuto: true })).ok, false);
+  const commit = { ...f.call('run_command', { command: 'git', args: ['commit', '-m', 'automatic local fixture'] }), isAuto: true };
+  assert.equal((await f.post('/execute', commit)).ok, true);
+  const before = f.git('rev-parse', 'HEAD'); assert.equal((await f.post('/execute', commit)).ok, true); assert.equal(f.git('rev-parse', 'HEAD'), before);
+  f.git('add', '-f', '.env');
+  assert.equal((await f.post('/execute', { ...f.call('run_command', { command: 'git', args: ['commit', '-m', 'must refuse secrets'] }), isAuto: true })).ok, false);
+  assert.equal(f.git('rev-parse', 'HEAD'), before);
+});
+
+test('skills HTTP discovery and reading work across providers with auth, no general external file access', async t => {
+  const f = await fixture(t, { skillsRoots: [] });
+  assert.equal((await f.post('/skills')).total, 0);
+  assert.equal((await f.post('/skills', {}, { Authorization: 'Bearer bad' })).status, 401);
+  const skill = path.join(f.root, '.agents/skills/review'); fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, 'SKILL.md'), '---\nname: review\ndescription: Review code carefully.\n---\nReview instructions.');
+  const g = await fixture(t, { skillsRoots: [path.join(f.root, '.agents/skills')] });
+  const catalog = await g.post('/skills'); assert.equal(catalog.skills.length, 1); assert.equal((await g.post('/health')).skills, true);
+  for (const provider of ['gemini', 'chatgpt', 'claude']) {
+    const listed = await g.post('/execute', { ...g.call('list_skills', {}), isAuto: true }); assert.equal(listed.ok, true);
+    const body = g.call('read_skill', { skillId: catalog.skills[0].id }); body.context.provider = provider;
+    const read = await g.post('/execute', { ...body, isAuto: true }); assert.equal(read.ok, true); assert.match(read.output, /Review instructions/);
+  }
+  assert.equal((await g.execute('read_file', { filePath: path.join(skill, 'SKILL.md') })).ok, false);
+  assert.equal((await g.execute('read_skill', { skillId: catalog.skills[0].id, path: '../../../sample.txt' })).ok, false);
 });
