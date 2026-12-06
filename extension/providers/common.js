@@ -180,7 +180,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     }
     return { ok: false, retryable: true, waitKind: 'send', error: 'Menunggu tombol Kirim siap…' };
   }
-  const nonContent = 'button, script, style, [aria-hidden="true"], .cdk-visually-hidden, .sr-only, .visually-hidden, [class*="screen-reader"]';
+  const nonContent = 'button, script, style, [aria-hidden="true"]:not(.query-text-line), .cdk-visually-hidden, .sr-only, .visually-hidden, [class*="screen-reader"]';
   const userText = node => {
     const content = (node.querySelector('.query-text') || node).cloneNode(true);
     content.querySelectorAll(nonContent).forEach(el => el.remove());
