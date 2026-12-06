@@ -1,0 +1,4 @@
+/* Local fonts: OFL licenses in fonts/. No external requests. */
+@font-face{font-family:'ZT Plex Sans';font-style:normal;font-weight:400;font-display:swap;src:url('fonts/plex-regular.ttf') format('truetype')}
+@font-face{font-family:'ZT Plex Sans';font-style:normal;font-weight:600;font-display:swap;src:url('fonts/plex-semibold.ttf') format('truetype')}
+@font-face{font-family:'ZT JetBrains Mono';font-style:normal;font-weight:400;font-display:swap;src:url('fonts/jetbrains-mono.ttf') format('truetype')}

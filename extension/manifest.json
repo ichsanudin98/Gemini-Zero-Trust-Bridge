@@ -1,32 +1,75 @@
 {
   "manifest_version": 3,
-  "name": "Gemini Zero-Trust Bridge",
-  "version": "1.1.0",
-  "description": "Zero-Trust bridge antara Gemini Web Chat dan workspace lokal (multi-workspace per tab & Auto-Allow).",
+  "name": "Zero Trust Bridge",
+  "version": "2.7.4",
+  "description": "Bridge workspace lokal untuk Gemini, ChatGPT, dan Claude: approval, preview diff, multi-workspace dan Auto-Allow per tab.",
   "permissions": [
     "storage",
     "activeTab"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
-    "https://gemini.google.com/*"
+    "https://gemini.google.com/*",
+    "https://chatgpt.com/*",
+    "https://claude.ai/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Gemini Zero-Trust Bridge"
+    "default_title": "Zero Trust Bridge",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
   "content_scripts": [
     {
       "matches": [
-        "https://gemini.google.com/*"
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://claude.ai/*"
       ],
       "js": [
+        "providers/registry.js",
+        "core/protocol.js",
+        "core/queue.js",
+        "core/command-policy.js",
+        "core/automation.js",
+        "core/history.js",
+        "providers/common.js",
+        "providers/gemini.js",
+        "providers/chatgpt.js",
+        "providers/claude.js",
+        "ui/widget.js",
         "content.js"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "css": [
+        "ui/fonts.css"
+      ]
+    }
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "ui/fonts/*.ttf",
+        "icons/icon-48.png"
+      ],
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://claude.ai/*"
+      ]
     }
   ]
 }

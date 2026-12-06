@@ -17,13 +17,24 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 CONFIG_FILE="$CONFIG_DIR/gemini-zt-bridge.conf"
 
 # Runtime file disimpan di RAM (/dev/shm) bila tersedia agar token tidak menyentuh disk
-if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
+if [ -n "${ZT_BRIDGE_RUNTIME_DIR:-}" ]; then
+  RUNTIME_DIR="$ZT_BRIDGE_RUNTIME_DIR"
+elif [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
   RUNTIME_DIR="/dev/shm/gemini-zt-bridge-${UID:-$(id -u)}"
 else
   RUNTIME_DIR="/tmp/gemini-zt-bridge-${UID:-$(id -u)}"
 fi
 SESSIONS_DIR="$RUNTIME_DIR/sessions"
+if [ -L "$RUNTIME_DIR" ] || [ -L "$SESSIONS_DIR" ]; then
+  echo "Runtime directory tidak boleh berupa symlink." >&2
+  exit 1
+fi
+if [ -e "$RUNTIME_DIR" ] && [ ! -O "$RUNTIME_DIR" ]; then
+  echo "Runtime directory bukan milik user ini." >&2
+  exit 1
+fi
 mkdir -p "$SESSIONS_DIR"
+chmod 700 "$RUNTIME_DIR" "$SESSIONS_DIR"
 
 # Warna ANSI
 RED='\033[0;31m'
@@ -39,6 +50,7 @@ load_config() {
   DEFAULT_WORKSPACE=""
   DEFAULT_PORT="43110"
   DEFAULT_DOCKER=""
+  DEFAULT_TIMEOUT="30000"
   [ -f "$CONFIG_FILE" ] || return 0
   while IFS='=' read -r key val; do
     case "$key" in
@@ -46,6 +58,7 @@ load_config() {
       DEFAULT_WORKSPACE) DEFAULT_WORKSPACE="$val" ;;
       DEFAULT_PORT) DEFAULT_PORT="${val:-43110}" ;;
       DEFAULT_DOCKER) DEFAULT_DOCKER="$val" ;;
+      DEFAULT_TIMEOUT) DEFAULT_TIMEOUT="${val:-30000}" ;;
     esac
   done < "$CONFIG_FILE"
 }
@@ -57,6 +70,7 @@ EXT_IDS=${EXT_IDS//$'\n'/}
 DEFAULT_WORKSPACE=${DEFAULT_WORKSPACE//$'\n'/}
 DEFAULT_PORT=${DEFAULT_PORT//$'\n'/}
 DEFAULT_DOCKER=${DEFAULT_DOCKER//$'\n'/}
+DEFAULT_TIMEOUT=${DEFAULT_TIMEOUT//$'\n'/}
 EOF
 }
 
@@ -67,6 +81,7 @@ expand_path() {
 }
 
 copy_to_clipboard() {
+  [ "${ZT_BRIDGE_NO_CLIPBOARD:-0}" = "1" ] && return 1
   local text="$1"
   if command -v wl-copy >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
     printf '%s' "$text" | wl-copy
@@ -104,7 +119,7 @@ is_port_running() {
   if kill -0 "$pid" 2>/dev/null; then
     local cmd
     cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-    if [[ "$cmd" == *"server.mjs"* ]]; then
+    if [[ "$cmd" == *"$SERVER_JS"* ]]; then
       return 0
     fi
   fi
@@ -139,6 +154,7 @@ load_meta_of() {
   ACTIVE_WORKSPACE=""
   ACTIVE_PORT="$p"
   ACTIVE_DOCKER=""
+  ACTIVE_TIMEOUT="30000"
   local mf
   mf="$(meta_file_of "$p")"
   [ -f "$mf" ] || return 0
@@ -147,6 +163,7 @@ load_meta_of() {
       ACTIVE_WORKSPACE) ACTIVE_WORKSPACE="$val" ;;
       ACTIVE_PORT) ACTIVE_PORT="$val" ;;
       ACTIVE_DOCKER) ACTIVE_DOCKER="$val" ;;
+      ACTIVE_TIMEOUT) ACTIVE_TIMEOUT="${val:-30000}" ;;
     esac
   done < "$mf"
 }
@@ -270,6 +287,15 @@ configure_settings() {
     DEFAULT_DOCKER="$input_docker"
   fi
 
+  read -r -p "Default Command Timeout ms [100-300000] (${DEFAULT_TIMEOUT:-30000}): " input_timeout
+  if [ -n "$input_timeout" ]; then
+    if [[ "$input_timeout" =~ ^[0-9]+$ ]] && [ "$input_timeout" -ge 100 ] && [ "$input_timeout" -le 300000 ]; then
+      DEFAULT_TIMEOUT="$input_timeout"
+    else
+      echo -e "${YELLOW}Timeout tidak valid (gunakan 100-300000 ms); mempertahankan nilai lama.${NC}"
+    fi
+  fi
+
   save_config
   echo -e "${GREEN}Konfigurasi disimpan ke $CONFIG_FILE${NC}"
 }
@@ -278,6 +304,8 @@ start_server() {
   local quick_mode="${1:-0}"
   local arg_ws="${2:-}"
   local arg_port="${3:-}"
+  local restart_docker="${4-__default__}"
+  local restart_timeout="${5-__default__}"
   load_config
   prune_stale_sessions
 
@@ -297,6 +325,13 @@ start_server() {
 
   local ws="${arg_ws:-$DEFAULT_WORKSPACE}"
   local docker_img="$DEFAULT_DOCKER"
+  [ "$restart_docker" != "__default__" ] && docker_img="$restart_docker"
+  local cmd_timeout="${ZT_COMMAND_TIMEOUT:-${DEFAULT_TIMEOUT:-30000}}"
+  [ "$restart_timeout" != "__default__" ] && cmd_timeout="$restart_timeout"
+  if ! [[ "$cmd_timeout" =~ ^[0-9]+$ ]] || [ "$cmd_timeout" -lt 100 ] || [ "$cmd_timeout" -gt 300000 ]; then
+    echo -e "${RED}Command timeout tidak valid: $cmd_timeout (harus 100-300000 ms).${NC}"
+    return 1
+  fi
 
   if [ "$quick_mode" != "1" ] || [ -z "$ws" ]; then
     read -r -p "Workspace Path [${ws:-wajib diisi}]: " input_ws
@@ -350,7 +385,7 @@ start_server() {
   DEFAULT_WORKSPACE="$ws"
   save_config
 
-  local args=("$SERVER_JS" "--workspace" "$resolved_ws" "--ext-id" "$EXT_IDS" "--port" "$port")
+  local args=("$SERVER_JS" "--workspace" "$resolved_ws" "--ext-id" "$EXT_IDS" "--port" "$port" "--command-timeout" "$cmd_timeout")
   if [ -n "$docker_img" ]; then
     args+=("--docker" "$docker_img")
   fi
@@ -369,6 +404,7 @@ start_server() {
 ACTIVE_WORKSPACE=$resolved_ws
 ACTIVE_PORT=$port
 ACTIVE_DOCKER=$docker_img
+ACTIVE_TIMEOUT=$cmd_timeout
 EOF
 
   local token=""
@@ -390,13 +426,14 @@ EOF
     return 1
   fi
 
-  echo -e "\n${GREEN}✅ Gemini Zero-Trust Bridge AKTIF!${NC}"
+  echo -e "\n${GREEN}✅ Zero Trust Bridge v2 AKTIF!${NC}"
   echo -e "   Workspace : $(basename "$resolved_ws") ${DIM}($resolved_ws)${NC}"
   echo -e "   Port      : ${CYAN}$port${NC} (PID $pid)"
-  echo -e "   Token     : ${CYAN}$token${NC}"
 
-  if copy_to_clipboard "$token"; then
-    echo -e "   Clipboard : ${GREEN}Token otomatis tersalin! Masukkan Port $port & Ctrl+V di Popup Extension.${NC}"
+  local connection_code="ztbridge:v1:$port:$token"
+  echo -e "   Koneksi   : ${CYAN}$connection_code${NC}"
+  if copy_to_clipboard "$connection_code"; then
+    echo -e "   Clipboard : ${GREEN}Kode koneksi tersalin! Tempel di Popup Extension, lalu klik Hubungkan.${NC}"
   else
     echo -e "   Clipboard : ${DIM}(Install xclip/wl-clipboard jika ingin auto-copy)${NC}"
   fi
@@ -454,22 +491,24 @@ restart_server() {
   local p="$PICKED_PORT"
   load_meta_of "$p"
   local ws="$ACTIVE_WORKSPACE"
+  local docker_img="$ACTIVE_DOCKER"
+  local cmd_timeout="$ACTIVE_TIMEOUT"
   stop_single_port "$p"
-  start_server 1 "$ws" "$p"
+  start_server 1 "$ws" "$p" "$docker_img" "$cmd_timeout"
 }
 
 force_kill_all() {
-  local pids
-  pids="$(pgrep -f "server/server\.mjs" || true)"
-  if [ -z "$pids" ]; then
-    rm -f "$SESSIONS_DIR"/*
-    echo -e "${YELLOW}Tidak ada proses server/server.mjs yang aktif.${NC}"
-    return 0
-  fi
-  echo -e "${RED}Menghentikan paksa proses:${NC} $pids"
-  kill -9 $pids 2>/dev/null || true
-  rm -f "$SESSIONS_DIR"/*
-  echo -e "${GREEN}✅ Semua proses server.mjs berhasil di-kill & runtime dibersihkan.${NC}"
+  local p any=0
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if is_port_running "$p"; then
+      stop_single_port "$p"
+      any=1
+    fi
+  done < <(list_active_ports)
+  [ "$any" -eq 0 ] && echo -e "${YELLOW}Tidak ada sesi Bridge terkelola yang aktif.${NC}"
+  [ "$any" -eq 1 ] && echo -e "${GREEN}✅ Semua sesi Bridge terkelola dihentikan & runtime dibersihkan.${NC}"
+  return 0
 }
 
 show_session_detail() {
@@ -482,11 +521,13 @@ show_session_detail() {
   echo -e "\n${GREEN}Status    : RUNNING (Port $p | PID $pid)${NC}"
   echo -e "Workspace : ${ACTIVE_WORKSPACE:-unknown}"
   echo -e "Docker    : ${ACTIVE_DOCKER:-OFF}"
+  echo -e "Timeout   : ${ACTIVE_TIMEOUT:-30000} ms"
   echo -e "Log (RAM) : $(log_file_of "$p")"
-  echo -e "Token     : ${CYAN}${token:-tidak terbaca}${NC}"
 
-  if [ -n "$token" ] && copy_to_clipboard "$token"; then
-    echo -e "Clipboard : ${GREEN}Token port $p disalin ke clipboard!${NC}"
+  local connection_code="ztbridge:v1:$p:$token"
+  if [ -n "$token" ]; then echo -e "Koneksi   : ${CYAN}$connection_code${NC}"; fi
+  if [ -n "$token" ] && copy_to_clipboard "$connection_code"; then
+    echo -e "Clipboard : ${GREEN}Kode koneksi port $p disalin ke clipboard!${NC}"
   fi
 }
 
@@ -527,7 +568,7 @@ while true; do
   load_config
   prune_stale_sessions
   echo -e "\n${CYAN}==================================================${NC}"
-  echo -e "${CYAN}   🛡️  GEMINI ZERO-TRUST BRIDGE (MULTI-WORKSPACE)${NC}"
+  echo -e "${CYAN}   🛡️  ZERO TRUST BRIDGE (MULTI-WORKSPACE)${NC}"
   echo -e "${CYAN}==================================================${NC}"
 
   active_ports=()
@@ -554,11 +595,11 @@ while true; do
   echo " 4) Restart 1 Workspace (generate token baru)"
   echo " 5) Status & Copy Token Sesi"
   echo " 6) Lihat Live Audit Log"
-  echo " 7) Force Kill Semua Proses server.mjs"
+  echo " 7) Force Kill Semua Sesi Bridge Terkelola"
   echo " 8) Ubah Config Default (Ext ID, Port, Docker)"
   echo " 0) Keluar (semua server tetap jalan di background)"
   echo -e "${CYAN}--------------------------------------------------${NC}"
-  read -r -p "Pilih menu [0-8]: " choice
+  read -r -p "Pilih menu [0-8]: " choice || exit 0
 
   case "$choice" in
     1) start_server 0 ;;

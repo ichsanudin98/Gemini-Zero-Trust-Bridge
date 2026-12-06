@@ -1,0 +1,228 @@
+ZT.createAdapter = (config, doc = document, loc = location) => {
+  const visible = el => {
+    if (!el?.isConnected || !el.getBoundingClientRect().width || !el.getBoundingClientRect().height || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+    for (let node = el; node?.nodeType === 1; node = node.parentElement) {
+      const style = doc.defaultView.getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return false;
+    }
+    return true;
+  };
+  const enabled = el => visible(el) && !el.disabled && !el.readOnly && !el.closest('[aria-disabled="true"]');
+  const first = (selectors) => selectors.flatMap(s => [...doc.querySelectorAll(s)]).find(visible) || null;
+  // Quill/ProseMirror represent pasted newlines as paragraphs. innerText can
+  // introduce extra paragraph spacing, while textContent drops the newlines.
+  const text = (el) => {
+    if ('value' in el) return el.value;
+    const read = node => {
+      if (node.nodeType === 3) return node.nodeValue;
+      if (node.nodeName === 'BR') return '\n';
+      const children = [...node.childNodes];
+      let value = '';
+      children.forEach((child, i) => {
+        const block = /^(P|DIV|LI|PRE|UL|OL|BLOCKQUOTE|H[1-6])$/.test(child.nodeName);
+        // Native contenteditable input can leave the first line as a bare text
+        // node followed by DIV/P lines. A boundary is needed before that block,
+        // as well as after it; otherwise the first two lines become joined.
+        if (block && value && !value.endsWith('\n')) value += '\n';
+        value += read(child);
+        if (block && i < children.length - 1 && !value.endsWith('\n')) value += '\n';
+      });
+      return value;
+    };
+    return read(el).replace(/\r\n/g, '\n');
+  };
+  const editor = () => {
+    const candidates = [...new Set(config.editors.flatMap(selector => [...doc.querySelectorAll(selector)]))]
+      .filter(el => enabled(el) && (el.tagName === 'TEXTAREA' || el.isContentEditable));
+    const focused = doc.activeElement;
+    return candidates.find(el => el === focused || el.contains(focused)) || candidates[0] || null;
+  };
+  const sendButton = () => first(config.send)?.closest('button') || first(config.send);
+  const busy = () => Boolean(first(config.stop) || [...doc.querySelectorAll(config.streaming)].some(visible));
+  const responseNodes = () => [...doc.querySelectorAll(config.responses)].filter(el => visible(el) && !el.parentElement?.closest(config.responses));
+  const userNodes = () => [...doc.querySelectorAll(config.users)].filter(visible);
+  const isEditor = (target) => { const el = editor(); return Boolean(el && (el === target || el.contains(target))); };
+  const BUILD_VERSION = globalThis.chrome?.runtime?.getManifest?.()?.version || '2.7.4';
+  const normalized = value => value.replace(/\r\n?/g, '\n').trim();
+  let lastDeliveryDiagnostic = null, writeStrategy = 'none';
+  const matchesDraft = (el, expected) => normalized(text(el)) === normalized(expected)
+    || (el.isContentEditable && normalized(el.innerText || '') === normalized(expected));
+  const charKind = char => char === undefined ? 'end' : char === '\n' ? 'newline' : char === '\r' ? 'return' : char === '\t' ? 'tab'
+    : char === ' ' ? 'space' : char === '\u00a0' ? 'nbsp' : /[\u200b\u200c\u200d\ufeff]/.test(char) ? 'invisible' : 'text';
+  function diagnose(el, expected, outcome) {
+    const actual = el ? normalized(text(el)) : '', wanted = normalized(expected);
+    let mismatch = 0; while (mismatch < actual.length && mismatch < wanted.length && actual[mismatch] === wanted[mismatch]) mismatch++;
+    const count = (value, pattern) => (value.match(pattern) || []).length;
+    lastDeliveryDiagnostic = { build: BUILD_VERSION, strategy: writeStrategy, outcome, expectedLength: wanted.length, actualLength: actual.length,
+      expectedLines: count(wanted, /\n/g) + 1, actualLines: count(actual, /\n/g) + 1, mismatch,
+      expectedKind: charKind(wanted[mismatch]), actualKind: charKind(actual[mismatch]),
+      renderedMatch: Boolean(el?.isContentEditable && normalized(el.innerText || '') === wanted),
+      nbsp: count(actual, /\u00a0/g), invisible: count(actual, /[\u200b\u200c\u200d\ufeff]/g),
+      paragraphs: el?.querySelectorAll('p').length || 0, divs: el?.querySelectorAll('div').length || 0,
+      breaks: el?.querySelectorAll('br').length || 0, lists: el?.querySelectorAll('li').length || 0 };
+    return lastDeliveryDiagnostic;
+  }
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const waitingEditor = (error = 'Menunggu editor siap…', extra = {}) => ({ ok: false, retryable: true, waitKind: 'editor', error, ...extra });
+  async function insert(value, { requireEmpty = false, resumeDraft, cancelled = () => false } = {}) {
+    const el = editor();
+    if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+    if (!el || busy()) return waitingEditor(busy() ? 'Menunggu AI selesai menjawab…' : undefined);
+    const before = text(el);
+    // A previous attempt owns this exact payload. Observe it again rather than
+    // appending a second copy, including when the provider commits after a timeout.
+    if (resumeDraft && before.trim()) return verifyDraft(resumeDraft, before, cancelled, true);
+    // A reload may lose in-memory draft ownership while the provider retains
+    // its own result. A matching receipt only allows rechecking; verification
+    // still requires the complete payload before sending.
+    if (requireEmpty && before.trim() && (matchesDraft(el, value) || ZT.matchesDelivery(before, value))) return verifyDraft(value, before, cancelled, true);
+    if (requireEmpty && before.trim()) return { ok: false, retryable: true, waitKind: 'draft', error: 'Menunggu draft kamu kosong…' };
+    const expected = before ? `${before}\n${value}` : value;
+    el.focus();
+    if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+    if (editor() !== el || busy()) return waitingEditor();
+    if (text(el) !== before) return { ok: false, retryable: true, waitKind: 'draft', error: 'Menunggu draft kamu kosong…' };
+    if (el.tagName === 'TEXTAREA') {
+      writeStrategy = 'textarea';
+      const setter = Object.getOwnPropertyDescriptor(doc.defaultView.HTMLTextAreaElement.prototype, 'value')?.set;
+      if (!setter) return { ok: false, error: 'Setter editor tidak tersedia.' };
+      setter.call(el, expected);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    } else {
+      const range = doc.createRange(); range.selectNodeContents(el); range.collapse(false);
+      const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      let handled = false;
+      // Gemini should receive a plain native edit before its clipboard pipeline
+      // gets a chance to reinterpret Markdown/rich content. Never fall back if
+      // an attempt consumed input or changed the draft, even partially.
+      if (config.nativeInsert) {
+        writeStrategy = 'native';
+        try { handled = doc.execCommand('insertText', false, before ? `\n${value}` : value); } catch { /* Untouched editor can use paste fallback. */ }
+        handled = handled || !el.isConnected || editor() !== el || text(el) !== before;
+      }
+      if (!handled && !cancelled() && !busy()) {
+        writeStrategy = 'paste';
+        try {
+          const transfer = new DataTransfer(); transfer.setData('text/plain', before ? `\n${value}` : value);
+          const event = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true });
+          el.dispatchEvent(event);
+          await wait(250);
+          handled = event.defaultPrevented || matchesDraft(el, expected);
+        } catch { /* The native fallback is only safe on the same untouched editor. */ }
+      }
+      if (!handled && !config.nativeInsert && !cancelled() && el.isConnected && editor() === el && text(el) === before && !busy()) {
+        const range = doc.createRange(); range.selectNodeContents(el); range.collapse(false);
+        const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range); el.focus();
+        writeStrategy = 'native-fallback';
+        doc.execCommand('insertText', false, before ? `\n${value}` : value);
+      }
+    }
+    return verifyDraft(expected, before, cancelled);
+  }
+  async function verifyDraft(expected, before, cancelled, resuming = false) {
+    // Providers may expose intermediate text or replace the composer. Require a
+    // stable complete draft, and allow the full settling window before failing.
+    let matchedEditor = null, matchedAt = 0, edited = false;
+    const userEdit = event => { if (event.isTrusted && isEditor(event.target)) edited = true; };
+    doc.addEventListener('beforeinput', userEdit, true);
+    doc.addEventListener('input', userEdit, true);
+    try {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        await wait(150);
+        if (cancelled()) return { ok: false, expectedDraft: expected, error: 'Penyisipan dihentikan karena konteks/kebijakan berubah. Periksa draft.' };
+        if (edited) return { ok: false, expectedDraft: expected, error: 'Draft diedit saat hasil dimasukkan. Periksa draft sebelum melanjutkan.' };
+        const current = editor();
+        if (current && matchesDraft(current, expected)) {
+          if (matchedEditor !== current) { matchedEditor = current; matchedAt = Date.now(); }
+          else if (Date.now() - matchedAt >= 300) { diagnose(current, expected, 'verified'); return { ok: true, draft: normalized(expected) }; }
+        } else { matchedEditor = null; matchedAt = 0; }
+      }
+      const current = editor();
+      if (current && matchesDraft(current, expected)) {
+        return waitingEditor('Memastikan hasil masuk…', { expectedDraft: expected });
+      }
+      if (!current || (text(current) === before && !resuming) || !text(current).trim()) {
+        return waitingEditor('Menunggu editor menerima hasil…', { expectedDraft: expected });
+      }
+      const diagnostic = diagnose(current, expected, 'mismatch');
+      return { ok: false, expectedDraft: expected, diagnostic,
+        error: `Editor belum mengonfirmasi teks lengkap. ZT-DRAFT ${diagnostic.strategy} ${diagnostic.expectedLength}/${diagnostic.actualLength} @${diagnostic.mismatch} ${diagnostic.expectedKind}>${diagnostic.actualKind}.` };
+    } finally {
+      doc.removeEventListener('beforeinput', userEdit, true);
+      doc.removeEventListener('input', userEdit, true);
+    }
+  }
+  async function send(expected, cancelled = () => false) {
+    for (let i = 0; i < 20; i++) {
+      if (cancelled()) return { ok: false, error: 'Auto-Send dibatalkan.' };
+      if (busy()) return waitingEditor('Menunggu AI selesai menjawab…');
+      const el = editor(), button = sendButton();
+      if (!el) return waitingEditor();
+      if (!matchesDraft(el, expected)) {
+        // Before dispatch, an empty replacement editor is safe to refill with the stored result.
+        if (!text(el).trim()) return waitingEditor('Editor dimuat ulang; menyiapkan hasil kembali…', { needsInsert: true });
+        return { ok: false, error: 'Draft berubah; Auto-Send dihentikan.' };
+      }
+      if (button && enabled(button)) {
+        const receiptSnapshot = captureDelivery(expected);
+        button.click();
+        // Only a newly observed matching user message confirms acceptance. Empty or
+        // replaced composers and unrelated generation indicators are not receipts.
+        for (let j = 0; j < 30; j++) {
+          await wait(200);
+          if (cancelled()) return { ok: false, dispatched: true, receiptSnapshot, error: 'Konteks berubah setelah klik Kirim. Periksa percakapan.' };
+          if (findDelivery(expected, receiptSnapshot)) return { ok: true, dispatched: true, receiptSnapshot };
+        }
+        return { ok: false, dispatched: true, receiptSnapshot, error: 'Menunggu konfirmasi pesan terkirim. Bridge memeriksa ulang otomatis tanpa mengirim ulang.' };
+      }
+      await wait(150);
+    }
+    return { ok: false, retryable: true, waitKind: 'send', error: 'Menunggu tombol Kirim siap…' };
+  }
+  const nonContent = 'button, script, style, [aria-hidden="true"], .cdk-visually-hidden, .sr-only, .visually-hidden, [class*="screen-reader"]';
+  const userText = node => {
+    const content = (node.querySelector('.query-text') || node).cloneNode(true);
+    content.querySelectorAll(nonContent).forEach(el => el.remove());
+    return text(content).trim();
+  };
+  // A unique matching receipt appearing after dispatch is authoritative even if
+  // the provider reuses a user node or detaches the preceding assistant response.
+  // An already-present match cannot confirm a fresh send after a history rerender.
+  const captureDelivery = expected => ({ alreadyPresent: userNodes().some(node => ZT.matchesDelivery(userText(node), expected)) });
+  const findDelivery = (expected, snapshot) => snapshot && !snapshot.alreadyPresent
+    ? userNodes().find(node => ZT.matchesDelivery(userText(node), expected)) || null : null;
+  return {
+    id: config.id, name: config.name,
+    capabilities: { scan: true, insert: true, autoSend: true, handoff: true },
+    conversationPath: () => loc.pathname,
+    summary: node => {
+      const copy = node.cloneNode(true);
+      copy.querySelectorAll(`pre, code, ${nonContent}`).forEach(el => el.remove());
+      return text(copy).trim().slice(0, 1800);
+    },
+    editor, isEditor, isGenerating: busy, responseNodes, userNodes,
+    // Tool results are continuations of the same task, not a new user request.
+    requestIsActive: response => {
+      if (!response?.isConnected) return false;
+      const user = userNodes().filter(node => !ZT.deliveryReceipt(userText(node))).at(-1);
+      return user ? Boolean(user.compareDocumentPosition(response) & 4) : response === responseNodes().at(-1);
+    },
+    userText, captureDelivery, findDelivery,
+    afterNewUser: (response, oldUsers) => {
+      const latest = userNodes().at(-1);
+      return Boolean(latest && (oldUsers instanceof Map ? oldUsers.get(latest) !== userText(latest) : !oldUsers.has(latest)) && (latest.compareDocumentPosition(response) & 4));
+    },
+    isSendTarget: (target) => { const btn = sendButton(); return Boolean(btn && (target === btn || btn.contains(target))); },
+    blocks: () => responseNodes().flatMap((response, index, all) => [...response.querySelectorAll('pre code, code')]
+      .filter(block => !block.parentElement?.closest('code'))
+      .map(block => ({ block, response, latest: index === all.length - 1, text: block.textContent?.trim() || '' }))),
+    turns: () => [...doc.querySelectorAll(config.turns)].filter(visible).map(el => ({
+      role: el.matches(config.users) ? 'USER' : 'ASSISTANT', text: (el.innerText || el.textContent || '').trim(),
+    })),
+    diagnostics: () => ({ provider: config.name, build: BUILD_VERSION, editor: Boolean(editor()), send: Boolean(sendButton()),
+      delivery: lastDeliveryDiagnostic, responses: responseNodes().length, generating: busy(), draft: Boolean(editor() && text(editor()).trim()),
+      capabilities: { scan: true, insert: Boolean(editor()), autoSend: Boolean(editor() && sendButton()), handoff: true } }),
+    insert, send,
+  };
+};

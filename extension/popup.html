@@ -1,159 +1,109 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="id">
 <head>
-  <meta charset="UTF-8" />
-  <style>
-    body { font-family: system-ui, sans-serif; width: 350px; padding: 12px; background: #0f172a; color: #e2e8f0; margin: 0; }
-    h3 { margin: 0 0 8px; font-size: 14px; color: #38bdf8; display: flex; justify-content: space-between; align-items: center; }
-    h4 { margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; color: #94a3b8; display: flex; justify-content: space-between; align-items: center; }
-    label { display: block; font-size: 11px; color: #94a3b8; margin: 6px 0 3px; }
-    input[type="text"], input[type="number"], input[type="password"], select {
-      width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px;
-      border: 1px solid #334155; background: #1e293b; color: #fff; font-size: 12px;
-    }
-    select:disabled, input:disabled, button:disabled { opacity: 0.45; cursor: not-allowed; }
-    .box { background: #111c33; border: 1px solid #293548; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
-    .row { display: flex; gap: 6px; align-items: center; }
-    .mt { margin-top: 8px; }
-    button { padding: 7px 10px; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 11px; }
-    .primary { background: #2563eb; color: #fff; flex: 1; }
-    .danger { background: #dc2626; color: #fff; }
-    .secondary { background: #334155; color: #e2e8f0; }
-    .mini { padding: 4px 7px; font-size: 10px; }
-    .badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px; }
-    .b-ok { background: #14532d; color: #86efac; }
-    .b-off { background: #7f1d1d; color: #fecaca; }
-    .b-warn { background: #713f12; color: #fef08a; }
-    #status { margin-bottom: 10px; font-size: 11px; padding: 7px 8px; border-radius: 6px; background: #1e293b; color: #94a3b8; word-break: break-word; }
-
-    .session-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
-    .session-item { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 6px; background: #0b1220; border: 1px solid #1e293b; font-size: 11px; }
-    .session-item.bound { border-color: #38bdf8; background: #0f213a; }
-    .session-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-    .session-port { font-family: monospace; color: #38bdf8; font-weight: 700; }
-    .empty { font-size: 11px; color: #64748b; text-align: center; padding: 6px; }
-
-    .toggle-row { display: flex; align-items: flex-start; gap: 8px; margin-top: 7px; cursor: pointer; font-size: 11px; color: #e2e8f0; }
-    .toggle-row input { margin-top: 2px; accent-color: #38bdf8; cursor: pointer; }
-    .toggle-warn input { accent-color: #f59e0b; }
-    .toggle-danger input { accent-color: #ef4444; }
-    .hint { font-size: 10px; color: #94a3b8; margin-top: 2px; line-height: 1.35; }
-    .policy-info { margin-top: 8px; font-size: 10px; padding: 6px 7px; border-radius: 6px; background: #0b1220; color: #94a3b8; font-family: monospace; word-break: break-word; }
-    .save-badge { font-size: 10px; color: #4ade80; font-weight: 700; text-transform: none; }
-    .inline-setting { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; font-size: 11px; }
-    .inline-setting select { width: 110px; }
-  </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zero Trust Bridge</title>
+  <link rel="stylesheet" href="ui/fonts.css">
+  <link rel="stylesheet" href="ui/popup.css">
 </head>
 <body>
-  <h3>
-    <span>🛡️ Gemini Zero-Trust Bridge</span>
-    <button id="copyId" class="secondary mini" title="Copy Chrome Extension ID">Copy ID</button>
-  </h3>
-
-  <div id="status">Memuat status...</div>
-
-  <!-- 1. Tab Binding & Live Settings -->
-  <div class="box" id="tabSection">
-    <h4>
-      <span>📌 Tab Gemini Aktif</span>
-      <span class="save-badge" id="tabBadge"></span>
-    </h4>
-    <div id="notGeminiHint" class="hint" style="display:none;">
-      Buka tab <code>gemini.google.com</code> untuk mengikat workspace ke tab tersebut.
-    </div>
-    <div id="geminiBindControls">
+  <h1 class="brand"><img src="icons/icon-48.png" alt="">Zero Trust Bridge</h1>
+  <p id="feedback" role="status" hidden></p>
+  <section class="workspace-block" aria-label="Workspace aktif">
+    <div class="row"><h2 id="workspaceName" class="workspace grow">Workspace lokal</h2><span id="connectionState" class="connection" role="status">Memuat…</span></div>
+    <p id="workspaceMeta" class="muted"></p>
+    <details id="workspacePicker">
+      <summary id="pickerLabel">Ganti workspace</summary>
+      <label for="tabWorkspaceSelect">Workspace untuk tab ini</label>
       <select id="tabWorkspaceSelect"></select>
+      <button id="unbind" class="text-button">Lepaskan dari tab ini</button>
+      <p class="hint">Mengganti workspace mengembalikan cara kerja ke Manual.</p>
+    </details>
+    <p id="notProviderHint" class="hint" hidden>Buka Gemini, ChatGPT, atau Claude untuk menggunakan workspace pada tab tersebut.</p>
+  </section>
 
-      <div id="boundSettings" style="display:none; margin-top:8px; border-top:1px solid #1e293b; padding-top:8px;">
-        <label for="profile">Profile Perintah (Live)</label>
-        <select id="profile">
-          <option value="strict">Strict (git, ls)</option>
-          <option value="web">Web (git, ls, npm, npx, node)</option>
-          <option value="mobile">Mobile (git, ls, ./gradlew)</option>
-          <option value="go">Go (git, ls, go)</option>
-          <option value="python">Python (git, ls, pytest, python3)</option>
-        </select>
-
-        <label class="toggle-row toggle-warn">
-          <input id="allowGitWrite" type="checkbox" />
-          <span>
-            <strong>Izinkan git add, commit &amp; rm</strong>
-            <div class="hint">Tetap wajib konfirmasi manual di widget. <code>git push</code> &amp; <code>rm</code> selalu diblokir.</div>
-          </span>
-        </label>
-
-        <div class="policy-info" id="policyInfo">-</div>
-      </div>
+  <section id="workSection" class="work-section" hidden>
+    <div class="row"><h2 id="modeLabel" class="grow">Cara kerja</h2><span id="autoBadge" class="saved" role="status"></span></div>
+    <div class="mode-options" role="group" aria-labelledby="modeLabel">
+      <button type="button" data-mode="manual" aria-pressed="true">Manual</button>
+      <button type="button" data-mode="read" aria-pressed="false">Baca</button>
+      <button type="button" data-mode="edit" aria-pressed="false">Baca + edit</button>
     </div>
-  </div>
+    <p id="modeDescription" class="hint"></p>
+    <p id="loopStatus" role="status" class="muted"></p>
+    <details id="customPolicy">
+      <summary>Sesuaikan otomatisasi</summary>
+      <label class="check"><input id="autoRead" type="checkbox"><span>Jalankan baca &amp; pencarian otomatis</span></label>
+      <label class="check"><input id="autoEdit" type="checkbox"><span>Terapkan edit otomatis<br><span class="muted">Tanpa persetujuan tiap diff; hash file tetap diperiksa.</span></span></label>
+      <label class="check"><input id="autoTasks" type="checkbox"><span>Jalankan perintah rutin otomatis<br><span class="muted">Build/test/lint pada toolchain yang diizinkan; git add/commit jika Git lokal diizinkan.</span></span></label>
+      <label class="check"><input id="autoInsert" type="checkbox"><span>Masukkan hasil ke draft otomatis</span></label>
+      <label class="check"><input id="autoSend" type="checkbox"><span>Kirim hasil otomatis</span></label>
+      <p class="hint">Kirim otomatis juga mengaktifkan penyisipan hasil. Instalasi, perintah bebas, dan git rm tetap meminta persetujuan.</p>
+    </details>
+  </section>
 
-  <!-- 2. Multi-Workspace Session Pool -->
-  <div class="box">
-    <h4>
-      <span>🔌 Workspace Terhubung</span>
-      <button id="wipeAll" class="danger mini">Wipe All</button>
-    </h4>
-    <div class="session-list" id="sessionList"></div>
+  <details id="accessSection" hidden>
+    <summary><span class="setting-icon" aria-hidden="true">&lt;/&gt;</span><span class="grow">Akses perintah</span><span id="accessSummary" class="setting-value"></span></summary>
+    <fieldset id="accessControls">
+      <p class="hint">Akses file dan Git baca tersedia. Pengaturan ini berlaku untuk semua tab yang memakai workspace ini.</p>
+      <label class="check"><input id="allowGitWrite" type="checkbox"><span>Izinkan perubahan Git lokal<br><span class="muted">add/commit dapat otomatis di Baca + edit. rm tetap meminta konfirmasi; push diblokir. File harus eksplisit.</span></span></label>
+      <label class="check"><input id="terminalEnabled" type="checkbox"><span>Terminal proyek</span></label>
+      <div id="toolchainOptions" class="indent" hidden>
+        <p class="hint">Pilih satu atau beberapa toolchain:</p>
+        <label class="check"><input type="checkbox" data-toolchain="node"><span>Node.js <span class="muted">· npm, npx, node</span></span></label>
+        <label class="check"><input type="checkbox" data-toolchain="python"><span>Python <span class="muted">· python3, pytest</span></span></label>
+        <label class="check"><input type="checkbox" data-toolchain="go"><span>Go</span></label>
+        <label class="check"><input type="checkbox" data-toolchain="gradle"><span>Gradle <span class="muted">· ./gradlew</span></span></label>
+        <p class="hint">Perintah rutin dapat berjalan otomatis pada mode Baca + edit; perintah lainnya meminta persetujuan. Tanpa Docker, skrip berjalan dengan hak pengguna komputer.</p>
+      </div>
+    </fieldset>
+    <p id="accessHint" class="hint"></p>
+    <span id="accessBadge" class="saved" role="status"></span>
+  </details>
 
-    <div style="border-top:1px solid #1e293b; padding-top:8px;">
+  <details id="connectPanel">
+    <summary id="connectLabel">Hubungkan workspace</summary>
+    <form id="connectForm" novalidate>
+      <div id="onboardingSteps" class="onboarding-box">
+        <p class="hint"><strong>Setup pertama kali?</strong> Salin ID ekstensi untuk memulai server lokal, lalu tempel kode koneksi di bawah.</p>
+        <button id="copyIdInline" type="button" class="subtle">Salin ID ekstensi</button>
+      </div>
+      <label for="connectionCode">Kode koneksi</label>
+      <input id="connectionCode" type="password" autocomplete="off" spellcheck="false" placeholder="Tempel ztbridge:v1:... dari terminal">
+      <p id="connectionHint" class="hint">Port dan token dibaca otomatis. Token hanya disimpan selama sesi browser.</p>
+      <details id="manualConnection"><summary>Masukkan port dan token terpisah</summary>
       <div class="row">
-        <div style="width:90px;">
-          <label for="port">Port</label>
-          <input id="port" type="number" value="43110" />
-        </div>
-        <div style="flex:1;">
-          <label for="token">Session Token (RAM)</label>
-          <input id="token" type="password" placeholder="Paste token dari terminal..." />
-        </div>
+        <div class="port"><label for="port">Port</label><input id="port" type="number" min="1024" max="65535" value="43110"></div>
+        <div class="grow"><label for="token">Token sesi</label><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Tempel token dari terminal"></div>
       </div>
-      <div class="row mt">
-        <button id="connect" class="primary">Connect &amp; Bind Tab Ini</button>
-      </div>
-    </div>
-  </div>
+      </details>
+      <button id="connect" class="primary" type="submit">Hubungkan</button>
+    </form>
+  </details>
 
-  <!-- 3. Auto-Allow Policy -->
-  <div class="box">
-    <h4>
-      <span>⚡ Auto-Allow (RAM-Only)</span>
-      <span class="save-badge" id="autoBadge"></span>
-    </h4>
-    <div class="hint">Otomatis reset ke OFF saat browser ditutup. <code>run_command</code> selalu wajib manual.</div>
-
-    <label class="toggle-row">
-      <input id="autoRead" type="checkbox" />
-      <span><strong>Level 1: Auto-Run Read-Only</strong> (<code>list_files</code>, <code>read_file</code>, <code>search_text</code>)</span>
-    </label>
-
-    <label class="toggle-row toggle-warn">
-      <input id="autoEdit" type="checkbox" />
-      <span><strong>Level 2: Auto-Run Edit File</strong> (<code>patch_file</code>, <code>write_file</code>)</span>
-    </label>
-
-    <label class="toggle-row">
-      <input id="autoInsert" type="checkbox" />
-      <span><strong>Auto-Insert Output ke Chat</strong> (tekan Enter manual)</span>
-    </label>
-
-    <label class="toggle-row toggle-danger">
-      <input id="autoSend" type="checkbox" />
-      <span>
-        <strong>Level 3: Auto-Send Loop Penuh</strong>
-        <div class="hint">Otomatis insert &amp; klik Kirim di Gemini. Bisa dihentikan kapan saja lewat tombol Pause/Off di widget.</div>
-      </span>
-    </label>
-
-    <div class="inline-setting">
-      <span>Batas Langkah (Circuit Breaker)</span>
+  <details id="advanced">
+    <summary><svg class="setting-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M8 4v6m8 4v6"/></svg><span class="grow">Pengaturan lanjutan</span></summary>
+    <div id="stepLimitGroup">
+      <label for="maxSteps">Batas langkah otomatis</label>
       <select id="maxSteps">
-        <option value="3">3 langkah</option>
-        <option value="5" selected>5 langkah</option>
-        <option value="10">10 langkah</option>
-        <option value="20">20 langkah</option>
+        <option value="0">Tanpa batas langkah</option><option value="3">3 langkah</option><option value="5">5 langkah</option><option value="10">10 langkah</option><option value="20">20 langkah</option><option value="30">30 langkah</option>
       </select>
+      <p class="hint">Tetap berhenti jika pengiriman belum pasti, konteks berubah, atau kegagalan berulang tanpa kemajuan. Jeda/Off tersedia di panel chat.</p>
+      <p id="policyInfo" class="hint break"></p>
     </div>
-  </div>
-
+    <button id="copyId" type="button" class="subtle">Salin ID ekstensi</button>
+    <div id="savedSessionsGroup" class="divider">
+      <label for="forgetSession">Koneksi tersimpan di sesi browser</label>
+      <select id="forgetSession"></select>
+      <div class="row actions"><button id="forget" type="button" class="text-button danger">Lupakan koneksi</button><button id="wipeAll" type="button" class="text-button danger">Lupakan semua</button></div>
+      <p class="hint">Menghapus koneksi dan riwayat sesi, tanpa menghapus file atau menghentikan server.</p>
+    </div>
+  </details>
+  <script src="providers/registry.js"></script>
+  <script src="core/connection.js"></script>
+  <script src="core/command-policy.js"></script>
+  <script src="core/automation.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>
