@@ -77,7 +77,13 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     // still requires the complete payload before sending.
     if (requireEmpty && before.trim() && (matchesDraft(el, value) || ZT.matchesDelivery(before, value))) return verifyDraft(value, before, cancelled, true);
     if (requireEmpty && before.trim()) return { ok: false, retryable: true, waitKind: 'draft', error: 'Menunggu draft kamu kosong…' };
-    const expected = before ? `${before}\n${value}` : value;
+    const hasDraft = Boolean(before.trim());
+    const trailingEmptyBlock = el.isContentEditable && hasDraft && el.lastElementChild
+      && /^(P|DIV)$/.test(el.lastElementChild.nodeName) && !el.lastElementChild.textContent && before.endsWith('\n');
+    const chunk = !hasDraft || trailingEmptyBlock ? value : `\n${value}`;
+    const expected = !hasDraft ? value
+      : trailingEmptyBlock ? `${before.endsWith('\n\n') ? before.slice(0, -1) : before}${value}`
+      : `${before}\n${value}`;
     el.focus();
     if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
     if (editor() !== el || busy()) return waitingEditor();
@@ -89,21 +95,26 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
       setter.call(el, expected);
       el.dispatchEvent(new Event('input', { bubbles: true }));
     } else {
-      const range = doc.createRange(); range.selectNodeContents(el); range.collapse(false);
-      const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      const placeCaret = () => {
+        const range = doc.createRange();
+        range.selectNodeContents(trailingEmptyBlock ? el.lastElementChild : el);
+        range.collapse(false);
+        const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      };
+      placeCaret();
       let handled = false;
       // Gemini should receive a plain native edit before its clipboard pipeline
       // gets a chance to reinterpret Markdown/rich content. Never fall back if
       // an attempt consumed input or changed the draft, even partially.
       if (config.nativeInsert) {
         writeStrategy = 'native';
-        try { handled = doc.execCommand('insertText', false, before ? `\n${value}` : value); } catch { /* Untouched editor can use paste fallback. */ }
+        try { handled = doc.execCommand('insertText', false, chunk); } catch { /* Untouched editor can use paste fallback. */ }
         handled = handled || !el.isConnected || editor() !== el || text(el) !== before;
       }
       if (!handled && !cancelled() && !busy()) {
         writeStrategy = 'paste';
         try {
-          const transfer = new DataTransfer(); transfer.setData('text/plain', before ? `\n${value}` : value);
+          const transfer = new DataTransfer(); transfer.setData('text/plain', chunk);
           const event = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true });
           el.dispatchEvent(event);
           await wait(250);
@@ -111,10 +122,9 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
         } catch { /* The native fallback is only safe on the same untouched editor. */ }
       }
       if (!handled && !config.nativeInsert && !cancelled() && el.isConnected && editor() === el && text(el) === before && !busy()) {
-        const range = doc.createRange(); range.selectNodeContents(el); range.collapse(false);
-        const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range); el.focus();
+        placeCaret(); el.focus();
         writeStrategy = 'native-fallback';
-        doc.execCommand('insertText', false, before ? `\n${value}` : value);
+        doc.execCommand('insertText', false, chunk);
       }
     }
     return verifyDraft(expected, before, cancelled);

@@ -71,7 +71,10 @@ document.addEventListener('paste', event => {
   const value = event.clipboardData.getData('text/plain');
   if (fixtureEditor.tagName === 'TEXTAREA') fixtureEditor.value += value;
   else {
-    const full = ZT.adapters[fixtureProvider]().userText(fixtureEditor) + value;
+    const last = fixtureEditor.lastElementChild, anchor = getSelection().anchorNode;
+    const atEmptyLast = last && /^(P|DIV)$/.test(last.nodeName) && !last.textContent && anchor && (anchor === last || last.contains(anchor));
+    const base = ZT.adapters[fixtureProvider]().userText(fixtureEditor);
+    const full = base ? `${base}${atEmptyLast ? '\n' : ''}${value}` : value;
     fixtureEditor.replaceChildren(...full.split('\n').map(line => {
       const p = document.createElement('p'); if (line) p.textContent = line; else p.append(document.createElement('br')); return p;
     }));
