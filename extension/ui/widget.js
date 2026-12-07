@@ -196,7 +196,7 @@ input { accent-color:var(--accent); }
     let diagText = '';
     if (diagnosticsOpen || !state.bound) {
       const diag = typeof diagnostics === 'function' ? diagnostics() : diagnostics;
-      diagText = `Provider: ${diag.provider} | Build: ${diag.build || 'unknown'} | Editor: ${diag.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diag.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diag.responses} | Generating: ${diag.generating ? 'ya' : 'tidak'} | Draft: ${diag.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diag.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diag.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
+      diagText = `Provider: ${diag.provider} | Build: ${diag.build || 'unknown'} | Editor: ${diag.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diag.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diag.responses}${Number.isFinite(diag.scanMs) ? ` | Scan: ${diag.scanMs} ms` : ''} | Generating: ${diag.generating ? 'ya' : 'tidak'} | Draft: ${diag.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diag.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diag.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
       $('diagPanel').textContent = diagText;
     }
     tabLabel('pending', 'Aktivitas', queue.items.size); tabLabel('logs', 'Riwayat', logs.length);
@@ -331,7 +331,10 @@ input { accent-color:var(--accent); }
         const hydrate = () => {
           if (details.dataset.hydrated) return;
           details.dataset.hydrated = '1';
-          contentSlot.append(el('pre', JSON.stringify(log.call.args, null, 2)), el('pre', log.formatted || log.error || ''));
+          const bodyText = log.formatted || log.error || '';
+          contentSlot.append(el('pre', JSON.stringify(log.call.args, null, 2)), el('pre', bodyText));
+          const hint = (log.status === 'ERROR' || log.error || log.formatted?.includes('status="ERROR"')) ? ZT.errorHint?.(log.error || bodyText) : '';
+          if (hint) contentSlot.append(el('p', `Petunjuk: ${hint}`, 'muted'));
         };
         details.addEventListener('toggle', () => { if (details.open) hydrate(); });
         details.append(summary, contentSlot, row); body.append(details);

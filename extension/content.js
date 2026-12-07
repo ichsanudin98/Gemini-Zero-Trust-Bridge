@@ -14,7 +14,27 @@
   const context = () => Object.fromEntries(['bindingId', 'workspaceId', 'serverId', 'provider', 'conversationId', 'path'].map(key => [key, state[key]]));
   const identity = (s) => JSON.stringify([s.bindingId, s.workspaceId, s.serverId, s.provider, s.conversationId, s.path]);
   const valid = (item) => !switching && state.bound && path === location.pathname && queue.current(item) && identity(item.context) === identity(state);
-  let lastAttentionLevel = '', attentionTitleMarked = false;
+  let lastAttentionLevel = '', attentionTitleMarked = false, lastScanMs = 0, chimeEnabled = false, sharedAudioCtx = null;
+  chrome.storage?.local?.get?.('ztPopupAppearance').then(data => { chimeEnabled = Boolean(data?.ztPopupAppearance?.chime); }).catch(() => {});
+  chrome.storage?.onChanged?.addListener?.((changes, area) => {
+    if (area === 'local' && changes.ztPopupAppearance) chimeEnabled = Boolean(changes.ztPopupAppearance.newValue?.chime);
+  });
+  function playAttentionChime() {
+    try {
+      const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') sharedAudioCtx = new AudioCtx();
+      if (sharedAudioCtx.state === 'suspended') sharedAudioCtx.resume().catch(() => {});
+      const ctx = sharedAudioCtx, osc = ctx.createOscillator(), gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.05, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(); osc.stop(ctx.currentTime + 0.26);
+    } catch { /* Audio autoplay or context may be blocked until user gesture. */ }
+  }
   function attentionState() {
     if (!state.bound) return '';
     const p = state.autoPolicy || ZT.defaultPolicy(), autoOn = Boolean(p.autoRead || p.autoEdit || p.autoTasks || p.autoInsert);
@@ -28,6 +48,7 @@
     if (level !== lastAttentionLevel) {
       lastAttentionLevel = level;
       try { chrome.runtime.sendMessage({ type: 'SET_TAB_ATTENTION', level }).catch?.(() => {}); } catch { /* Optional in non-extension contexts. */ }
+      if (level && document.hidden && chimeEnabled) playAttentionChime();
     }
     if (document.hidden && level) {
       if (!document.title.startsWith('[!] ')) { document.title = `[!] ${document.title}`; attentionTitleMarked = true; }
@@ -35,7 +56,7 @@
       document.title = document.title.slice(4); attentionTitleMarked = false;
     } else if (!document.hidden) attentionTitleMarked = false;
   }
-  const render = () => { updateAttention(); widget.render({ adapter, state, queue, logs, auto, diagnostics: () => adapter.diagnostics(), notes }); };
+  const render = () => { updateAttention(); widget.render({ adapter, state, queue, logs, auto, diagnostics: () => ({ ...adapter.diagnostics(), scanMs: lastScanMs }), notes }); };
   function notice(text, options) { widget.notice(text, options); }
   async function persist({ clearLogs = false, saveNotes = false } = {}) {
     if (!state.bound || switching) return;
@@ -136,6 +157,7 @@
   async function scan() {
     if (scanning || switching || !state.bound || path !== location.pathname) return;
     scanning = true;
+    const scanStart = performance.now();
     try {
       reconcileSent();
       let waitForStable = false;
@@ -186,9 +208,10 @@
       if (await publishSummary(generating)) waitForStable = true;
       if (state.conversationId?.includes('#')) { const users = adapter.userNodes(); if (users.length) newChatUsers = users; }
       if (waitForStable) { clearTimeout(scanTimer); scanTimer = setTimeout(scan, 1300); }
+      lastScanMs = Math.round((performance.now() - scanStart) * 10) / 10;
       reconcileSent(); render(); processAuto();
     } catch (err) { auto.pause(`Pemindai dijeda: ${err.message}`); notice(auto.reason); }
-    finally { scanning = false; }
+    finally { lastScanMs = Math.round((performance.now() - scanStart) * 10) / 10; scanning = false; }
   }
   async function fresh(item) {
     if (!valid(item)) throw new Error('Konteks berubah. Permintaan lama dibatalkan.');
@@ -211,7 +234,10 @@
       item.state = 'PENDING'; return true;
     } catch (err) {
       if (valid(item)) {
-        item.state = 'ERROR'; item.error = err.message; item.result = { ok: false, error: `Preview gagal; file belum diubah. ${err.message} Baca ulang file dan buat call baru dengan oldText unik serta expectedHash terbaru.` };
+        const advice = item.call.tool === 'write_file'
+          ? 'Untuk file baru gunakan "expectedHash": "missing"; untuk file yang sudah ada, baca ulang dulu lalu pakai expectedHash terbarunya.'
+          : 'Baca ulang file dan buat call baru dengan oldText unik serta expectedHash terbaru.';
+        item.state = 'ERROR'; item.error = err.message; item.result = { ok: false, error: `Preview gagal; file belum diubah. ${err.message} ${advice}` };
         item.formatted = ZT.formatResult(item.call, item.result);
         if (isAuto) { auto.steps++; item.stopReason = auto.record(item.call, item.result); if (item.stopReason && !state.autoPolicy.autoInsert) { auto.pause(item.stopReason, 'repeated'); item.stopReason = ''; } }
         notice(err.message);

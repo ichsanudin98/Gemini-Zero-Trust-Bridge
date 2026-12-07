@@ -205,6 +205,9 @@ test('redactText, errorHint, and handoff modes obey budget and safety invariants
   assert.equal(z.redactText(masked), masked);
   assert.match(z.errorHint('EADDRINUSE: Port 43110'), /--port/);
   assert.match(z.errorHint('ZT-DRAFT mismatch'), /draft/i);
+  assert.match(z.errorHint('File belum ada di disk; isi "expectedHash": "missing" untuk write_file'), /"missing"/);
+  assert.match(z.errorHint('Perintah "touch" tidak tersedia di bridge.'), /write_file/);
+  assert.match(z.errorHint('Toolchain "npm" belum diaktifkan pada workspace.'), /Akses perintah/);
   const out = z.handoff({ provider: 'gemini', workspace: 'ws', mode: 'second_opinion', handsOffFiles: ['a.js', 'b.js'], notes: 'sk-1234567890abcdefghij', turns: [] });
   assert.match(out, /=== HANDOFF ===/);
   assert.match(out, /Mode: Second Opinion/);

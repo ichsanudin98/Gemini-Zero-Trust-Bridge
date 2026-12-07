@@ -137,7 +137,14 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
   }
   async function execute(command, args, policy) {
-    if (!allowedCommands(policy).includes(command)) throw new Error('Perintah belum diizinkan. Pilih toolchain di Akses perintah.');
+    const allowed = allowedCommands(policy);
+    if (!allowed.includes(command)) {
+      const safeCmd = String(command).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40);
+      if (['touch', 'mkdir'].includes(command)) throw new Error(`Perintah "${safeCmd}" tidak tersedia di bridge. Gunakan write_file (dengan "expectedHash": "missing") untuk membuat file baru beserta folder induknya.`);
+      if (['cat', 'head', 'tail', 'sed', 'awk', 'grep', 'rg', 'find'].includes(command)) throw new Error(`Perintah "${safeCmd}" tidak tersedia di bridge. Gunakan read_file, read_files, search_text, atau list_files.`);
+      if (Object.values(TOOLCHAINS).flat().includes(command)) throw new Error(`Toolchain "${safeCmd}" belum diaktifkan pada workspace. Minta user mengaktifkannya di popup → Akses perintah.`);
+      throw new Error(`Perintah "${safeCmd}" tidak ada di allowlist bridge (${allowed.join(', ')}). Gunakan tool file bridge atau toolchain yang diizinkan.`);
+    }
     if (!Array.isArray(args) || args.length > 200 || args.some(x => typeof x !== 'string' || x.includes('\0'))) throw new Error('args harus array string (maksimum 200).');
     if (command === 'ls') {
       const flags = args.filter(x => x.startsWith('-'));

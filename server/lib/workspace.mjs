@@ -107,10 +107,15 @@ export function workspace(root) {
     const exists = fs.existsSync(target);
     const before = exists ? read(target) : '';
     const baseHash = exists ? hash(before) : 'missing';
-    if (typeof args.expectedHash !== 'string' || args.expectedHash !== baseHash) throw new Error('expectedHash wajib cocok dengan versi file (atau missing untuk file baru). Baca ulang file sebelum mengedit.');
+    if (typeof args.expectedHash !== 'string' || args.expectedHash !== baseHash) {
+      throw new Error(exists
+        ? `expectedHash tidak cocok (saat ini: ${baseHash}). Baca ulang file untuk mendapat isi dan expectedHash terbaru sebelum mengedit.`
+        : 'File belum ada di disk; untuk membuat file baru lewat write_file, isi "expectedHash": "missing" (tidak perlu read_file/touch dulu).');
+    }
     let after;
+    const crlfHint = before.includes('\r\n') ? ' File ini memakai akhir baris CRLF (\\r\\n).' : '';
     if (tool === 'patch_file') {
-      if (!exists) throw new Error('patch_file memerlukan file yang ada.');
+      if (!exists) throw new Error('patch_file memerlukan file yang ada. Gunakan write_file dengan "expectedHash": "missing" untuk membuat file baru.');
       if (args.edits !== undefined) {
         if (args.oldText !== undefined || args.newText !== undefined) throw new Error('Gunakan oldText/newText atau edits, bukan keduanya.');
         if (!Array.isArray(args.edits) || args.edits.length < 1 || args.edits.length > 20) throw new Error('edits harus array 1-20 hunk.');
@@ -119,7 +124,7 @@ export function workspace(root) {
             throw new Error(`edits[${i}] memerlukan oldText tidak kosong dan newText string.`);
           }
           const first = before.indexOf(hunk.oldText);
-          if (first < 0) throw new Error(`edits[${i}].oldText ditemukan 0 kali; harus tepat satu.`);
+          if (first < 0) throw new Error(`edits[${i}].oldText ditemukan 0 kali; harus tepat satu.${crlfHint}`);
           if (before.indexOf(hunk.oldText, first + 1) >= 0) throw new Error(`edits[${i}].oldText ditemukan lebih dari satu kali; harus tepat satu.`);
           return { start: first, end: first + hunk.oldText.length, newText: hunk.newText };
         }).sort((a, b) => a.start - b.start);
@@ -134,7 +139,7 @@ export function workspace(root) {
         if (typeof args.oldText !== 'string' || !args.oldText) throw new Error('patch_file memerlukan file yang ada dan oldText.');
         if (typeof args.newText !== 'string') throw new Error('newText harus string.');
         const count = before.split(args.oldText).length - 1;
-        if (count !== 1) throw new Error(`oldText ditemukan ${count} kali; harus tepat satu.`);
+        if (count !== 1) throw new Error(`oldText ditemukan ${count} kali; harus tepat satu.${count === 0 ? crlfHint : ''}`);
         after = before.replace(args.oldText, () => args.newText);
       }
     } else {

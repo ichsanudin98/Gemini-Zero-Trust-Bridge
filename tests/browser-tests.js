@@ -441,6 +441,20 @@
       assert(activeTexts.some(t => t.includes('active_after_receipts')), 'activeOnly missed active response after >6 receipts');
       oldResp.remove();
     });
+    await check(`${provider}: write_file preview failure guides expectedHash missing instead of oldText`, async () => {
+      w.fixture.setPreviewError('File belum ada di disk; untuk membuat file baru lewat write_file, isi "expectedHash": "missing".');
+      try {
+        const item = (await w.fixture.view.queue.add({ id: 'wf_missing_hash', tool: 'write_file', args: { filePath: 'new.ts', content: 'x' } }, w.fixture.state())).item;
+        const ok = await w.fixture.actions.prepare(item);
+        assert(!ok && item.formatted.includes('"expectedHash": "missing"') && !item.formatted.includes('oldText unik'), `misleading write_file error: ${item.formatted}`);
+        assert(w.fixture.shadow.textContent.includes('Petunjuk:') && w.fixture.shadow.textContent.includes('"missing"'), 'missing UI error hint for write_file');
+        w.fixture.actions.skip(item);
+      } finally { w.fixture.setPreviewError(null); }
+    });
+    await check(`${provider}: diagnostics callback includes non-negative scanMs timing`, () => {
+      const diag = typeof w.fixture.view.diagnostics === 'function' ? w.fixture.view.diagnostics() : w.fixture.view.diagnostics;
+      assert(Number.isFinite(diag?.scanMs) && diag.scanMs >= 0, 'missing scanMs in diagnostics');
+    });
   }
   document.title = `${failed ? 'FAIL' : 'PASS'}: ${passed} browser checks`;
   output.className = failed ? 'fail' : 'pass';

@@ -427,6 +427,25 @@ test('search_text skips .venv and __pycache__ while finding project matches', as
   assert.doesNotMatch(res.output, /\.venv/);
 });
 
+test('edit preview and command allowlist errors give self-healing hints', async t => {
+  const f = await fixture(); t.after(f.close);
+  const missingHash = await f.post('/preview', f.call('write_file', { filePath: 'brand-new.ts', content: 'export {};\n' }));
+  assert.equal(missingHash.ok, false);
+  assert.match(missingHash.error, /"expectedHash": "missing"/);
+  const touchRes = await f.execute('run_command', { command: 'touch', args: ['brand-new.ts'] });
+  assert.equal(touchRes.ok, false);
+  assert.match(touchRes.error, /write_file.*"expectedHash": "missing"/);
+  const npmRes = await f.execute('run_command', { command: 'npm', args: ['test'] });
+  assert.equal(npmRes.ok, false);
+  assert.match(npmRes.error, /Toolchain "npm" belum diaktifkan/);
+  fs.writeFileSync(path.join(f.root, 'crlf.txt'), 'a\r\nb\r\n');
+  const r = await f.execute('read_file', { filePath: 'crlf.txt' });
+  const crlfPatch = await f.post('/preview', f.call('patch_file', { filePath: 'crlf.txt', oldText: 'a\nc', newText: 'x', expectedHash: r.fileHash }));
+  assert.equal(crlfPatch.ok, false);
+  assert.match(crlfPatch.error, /CRLF/);
+});
+
+
 
 
 
