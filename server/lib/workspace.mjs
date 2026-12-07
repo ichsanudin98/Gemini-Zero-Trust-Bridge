@@ -3,10 +3,37 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const hash = (value) => crypto.createHash('sha256').update(value).digest('hex');
-export const sensitiveName = (name) => /^(\.git|\.env.*|id_(rsa|ed25519|ecdsa))$/i.test(name)
-  || /\.(pem|key|p12|pfx|jks|keystore|kdbx)$/i.test(name)
-  || /^(credentials|secrets|service-account).*\.json$/i.test(name);
-export const ignoredDirs = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'target', '.gradle']);
+const SENSITIVE_DIR_NAMES = new Set(['.git', '.terraform.d', '.password-store']);
+const SENSITIVE_NAMES = new Set([
+  '.npmrc', '.pypirc', '.netrc', '.git-credentials', '.pgpass', '.my.cnf', '.mylogin.cnf',
+  '.vault-token', '.s3cfg', '.dockercfg', '.boto', '.terraformrc', 'terraform.rc',
+  '.htpasswd', 'htpasswd', 'kubeconfig', 'oauth_creds.json', 'credentials.json',
+  '.credentials.json', 'secrets.json', 'auth.json', 'google_accounts.json', '.claude.json',
+]);
+const CODE_LIKE_EXTENSIONS = new Set([
+  '.py', '.pyi', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts',
+  '.go', '.rs', '.java', '.kt', '.kts', '.scala', '.rb', '.php', '.c', '.h', '.cc',
+  '.cpp', '.hpp', '.cs', '.swift', '.dart', '.lua', '.r', '.sql', '.sh', '.bash',
+  '.zsh', '.ps1', '.css', '.scss', '.sass', '.less', '.html', '.htm', '.vue',
+  '.svelte', '.astro', '.md', '.mdx', '.markdown', '.rst', '.proto', '.graphql', '.gql', '.prisma',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.bmp', '.avif',
+]);
+export const sensitiveName = (name, isDir = false) => {
+  const low = String(name || '').toLowerCase();
+  if (!low) return false;
+  if (SENSITIVE_DIR_NAMES.has(low) || /^\.env($|\.|_|-)/i.test(low)) return true;
+  if (isDir) return false;
+  if (SENSITIVE_NAMES.has(low)
+    || /^(id_(rsa|ed25519|ecdsa|dsa).*|.*_(rsa|ed25519|ecdsa|dsa))$/i.test(low)
+    || /^(\.?git-credentials.*|kubeconfig.*|.*\.kubeconfig|kube-config.*)$/i.test(low)
+    || /^(.*service[-_]?account.*|.*serviceaccount.*|.*firebase-adminsdk.*|credentials.*|secrets.*)\.json$/i.test(low)
+    || /\.(pem|key|p12|pfx|p8|ppk|pkcs12|jks|keystore|kdbx|ovpn|age|gpg|sqlite|sqlite3|db|tfstate|tfstate\..*|tfvars|tfvars\.json)$/i.test(low)) return true;
+  if (CODE_LIKE_EXTENSIONS.has(path.extname(low))) return false;
+  if (/\.env\.[^/]*$/i.test(low)) return true;
+  const probe = low.replace(/(tokeniz|design[-_.]?tokens?)/g, '');
+  return /(credential|token|secret|passwd|password|api[-_]?key|private[-_]?key|auth[-_]?key)/.test(probe);
+};
+export const ignoredDirs = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'target', '.gradle', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.cache', 'coverage', '.turbo', '.parcel-cache', '.output']);
 export const MAX_FILE_BYTES = 1024 * 1024;
 
 export function workspace(root) {
@@ -15,11 +42,15 @@ export function workspace(root) {
     const rel = path.relative(root, target);
     return rel === '' || (!rel.split(path.sep).includes('..') && !path.isAbsolute(rel));
   };
-  const sensitive = (target) => path.relative(root, target).split(path.sep).some(sensitiveName);
+  const sensitive = (target, asDir = false) => {
+    const parts = path.relative(root, target).split(path.sep).filter(Boolean);
+    return parts.some((part, i) => sensitiveName(part, i < parts.length - 1 || asDir));
+  };
   function resolve(input = '.', { write = false } = {}) {
     if (typeof input !== 'string' || !input || input.includes('\0')) throw new Error('Path tidak valid.');
     const target = path.resolve(root, input);
-    if (!inside(target) || sensitive(target)) throw new Error('Path keluar workspace atau menyentuh file sensitif.');
+    const targetIsDir = fs.existsSync(target) && fs.lstatSync(target).isDirectory();
+    if (!inside(target) || sensitive(target, targetIsDir)) throw new Error('Path keluar workspace atau menyentuh file sensitif.');
     // Check each segment, including dangling symlinks. Never create through a symlink.
     let cursor = root;
     for (const segment of path.relative(root, target).split(path.sep).filter(Boolean)) {
@@ -34,12 +65,12 @@ export function workspace(root) {
       if (stat.isSymbolicLink()) {
         if (write) throw new Error('Penulisan melalui symlink ditolak.');
         const real = fs.realpathSync(cursor);
-        if (!inside(real) || sensitive(real)) throw new Error('Symlink ditolak untuk target ini.');
+        if (!inside(real) || sensitive(real, fs.lstatSync(real).isDirectory())) throw new Error('Symlink ditolak untuk target ini.');
       }
     }
     if (!write || fs.existsSync(target)) {
       const real = fs.realpathSync(target);
-      if (!inside(real) || sensitive(real)) throw new Error('Symlink keluar workspace atau menuju file sensitif.');
+      if (!inside(real) || sensitive(real, fs.lstatSync(real).isDirectory())) throw new Error('Symlink keluar workspace atau menuju file sensitif.');
       return real;
     }
     return target;
@@ -61,7 +92,7 @@ export function workspace(root) {
       for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
         if (++visited > 10000) { scanLimited = true; return; }
         if (results.length >= limit) break;
-        if (sensitiveName(e.name) || e.isSymbolicLink() || (e.isDirectory() && ignoredDirs.has(e.name))) continue;
+        if (sensitiveName(e.name, e.isDirectory()) || e.isSymbolicLink() || (e.isDirectory() && ignoredDirs.has(e.name))) continue;
         const full = resolve(path.relative(root, path.join(dir, e.name)));
         results.push({ full, relative: path.relative(root, full), directory: e.isDirectory() });
         if (e.isDirectory()) visit(full, level + 1);
@@ -113,21 +144,39 @@ export function workspace(root) {
     if (Buffer.byteLength(after) > MAX_FILE_BYTES) throw new Error('Konten melebihi 1 MB.');
     return { target, before, after, baseHash, newHash: hash(after) };
   }
-  function apply(editPlan) {
-    const { target, after, baseHash } = editPlan;
-    const safe = resolve(path.relative(root, target), { write: true });
-    const actual = fs.existsSync(safe) ? hash(read(safe)) : 'missing';
-    if (actual !== baseHash) throw new Error('File berubah setelah preview. Buat preview baru.');
+  function writeAtomic(safe, content) {
     fs.mkdirSync(path.dirname(safe), { recursive: true });
     resolve(path.relative(root, safe), { write: true });
     // Preserve permissions and replace atomically within the same directory.
     const temp = path.join(path.dirname(safe), `.zt-${crypto.randomUUID()}.tmp`);
     try {
-      fs.writeFileSync(temp, after, { flag: 'wx', mode: fs.existsSync(safe) ? fs.statSync(safe).mode & 0o777 : 0o600 });
+      fs.writeFileSync(temp, content, { flag: 'wx', mode: fs.existsSync(safe) ? fs.statSync(safe).mode & 0o777 : 0o600 });
       fs.renameSync(temp, safe);
     } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
   }
-  return { root, id: hash(root), inside, sensitive, resolve, read, walk, edit, apply };
+  function apply(editPlan) {
+    const { target, after, baseHash } = editPlan;
+    const safe = resolve(path.relative(root, target), { write: true });
+    const actual = fs.existsSync(safe) ? hash(read(safe)) : 'missing';
+    if (actual !== baseHash) throw new Error('File berubah setelah preview. Buat preview baru.');
+    writeAtomic(safe, after);
+  }
+  function rollback(entry) {
+    const safe = resolve(entry.filePath || path.relative(root, entry.target), { write: true });
+    const exists = fs.existsSync(safe);
+    const actual = exists ? hash(read(safe)) : 'missing';
+    if (actual !== entry.newHash) throw new Error('File berubah setelah edit ini; rollback ditolak agar perubahan terbaru tidak tertimpa.');
+    if (entry.baseHash === 'missing') {
+      if (exists) {
+        const stat = fs.lstatSync(safe);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink > 1) throw new Error('Target rollback bukan file biasa.');
+        fs.unlinkSync(safe);
+      }
+      return;
+    }
+    writeAtomic(safe, entry.before);
+  }
+  return { root, id: hash(root), inside, sensitive, resolve, read, walk, edit, apply, rollback };
 }
 
 function singleHunkDiff(a, b, file, prefix, suffix) {

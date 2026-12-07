@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 
 function core() {
   const ctx = vm.createContext({ console, URL, crypto: crypto.webcrypto, TextEncoder, setTimeout, clearTimeout });
-  for (const file of ['providers/registry.js', 'core/protocol.js', 'core/connection.js', 'core/queue.js', 'core/command-policy.js', 'core/automation.js', 'core/history.js']) {
+  for (const file of ['providers/registry.js', 'core/protocol.js', 'core/connection.js', 'core/queue.js', 'core/command-policy.js', 'core/automation.js', 'core/redaction.js', 'core/error-hints.js', 'core/history.js']) {
     vm.runInContext(fs.readFileSync(new URL(`../extension/${file}`, import.meta.url), 'utf8'), ctx);
   }
   return ctx.ZT;
@@ -197,3 +197,19 @@ test('protocol documents and parses multi-hunk patch_file, read_files and filter
   assert.equal(z.autoEligible(batch, z.modePolicy('manual')), false);
   assert.equal(z.target(batch), 'a.js, b.js');
 });
+
+test('redactText, errorHint, and handoff modes obey budget and safety invariants', () => {
+  const z = core();
+  const masked = z.redactText('Authorization: Bearer secretToken1234\nhttps://u:p@host/x\ntoken=ghp_1234567890abcdef');
+  assert.doesNotMatch(masked, /secretToken1234|:p@|ghp_1234567890abcdef/);
+  assert.equal(z.redactText(masked), masked);
+  assert.match(z.errorHint('EADDRINUSE: Port 43110'), /--port/);
+  assert.match(z.errorHint('ZT-DRAFT mismatch'), /draft/i);
+  const out = z.handoff({ provider: 'gemini', workspace: 'ws', mode: 'second_opinion', handsOffFiles: ['a.js', 'b.js'], notes: 'sk-1234567890abcdefghij', turns: [] });
+  assert.match(out, /=== HANDOFF ===/);
+  assert.match(out, /Mode: Second Opinion/);
+  assert.match(out, /Hands-off.*a\.js, b\.js/);
+  assert.doesNotMatch(out, /1234567890abcdefghij/);
+  assert(out.length <= 6200);
+});
+

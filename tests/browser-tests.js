@@ -381,6 +381,66 @@
       await new Promise(resolve => setTimeout(resolve, 2200));
       assert(!w.fixture.view.queue.items.has('fixture_draft'), 'old pending call readmitted');
     });
+    await check(`${provider}: redaction masks secrets linearly and strips them from handoff`, () => {
+      const sample = [
+        'sk-1234567890abcdefghij',
+        'Authorization: Bearer secretBearerToken99',
+        'https://alice:topsecret@example.com/api',
+        '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----',
+        'ghp_1234567890abcdefghij',
+      ].join('\n');
+      const once = w.ZT.redactText(sample);
+      assert(!/1234567890|secretBearerToken99|topsecret|MIIEvQIBADAN/.test(once), `secret leaked: ${once}`);
+      assert(w.ZT.redactText(once) === once, 'redaction not idempotent');
+      const large = 'tokentoken'.repeat(12000);
+      const t0 = performance.now();
+      const fast = w.ZT.redactText(large);
+      assert(fast === large && performance.now() - t0 < 500, 'non-linear redaction timing');
+      const handoff = w.ZT.handoff({ provider, workspace: 'ws', notes: 'API_KEY=ghp_1234567890abcdefghij\nhttps://hooks.slack.com/services/T000/B000/XXXX9999', turns: [] });
+      assert(!/ghp_1234567890|XXXX9999/.test(handoff) && handoff.includes('[redacted]'), 'handoff leaked secret');
+    });
+    await check(`${provider}: actionable error hints render cleanly for local bridge and draft failures`, async () => {
+      assert(w.ZT.errorHint('EADDRINUSE: Port 43110').includes('--port'), 'missing port hint');
+      assert(w.ZT.errorHint('Preflight Docker gagal').includes('--docker'), 'missing docker hint');
+      const item = (await w.fixture.view.queue.add({ id: 'hint_err', tool: 'run_command', args: { command: 'ls' } }, w.fixture.state())).item;
+      item.result = { ok: false, error: 'Perintah "pytest" tidak ditemukan (ENOENT).' };
+      item.state = 'READY'; w.fixture.actions.refresh();
+      assert(w.fixture.shadow.textContent.includes('Petunjuk:') && w.fixture.shadow.textContent.includes('PATH host'), 'widget missing actionable error hint');
+      w.fixture.actions.skip(item);
+    });
+    await check(`${provider}: Urungkan edit action rolls back edit and hides button once undone`, async () => {
+      const item = (await w.fixture.view.queue.add({ id: 'undo_edit_1', tool: 'write_file', args: { filePath: 'demo.js', content: 'x', expectedHash: 'missing' } }, w.fixture.state())).item;
+      item.result = { ok: true, output: 'Berhasil write_file: demo.js', undoId: 'undo-undo_edit_1' };
+      item.formatted = '[TOOL_RESULT id="undo_edit_1" status="OK"]\nOK';
+      item.state = 'READY'; w.fixture.actions.refresh();
+      assert(w.fixture.shadow.textContent.includes('Urungkan edit'), 'missing Urungkan edit button');
+      await w.fixture.actions.undo(item);
+      assert(item.undone === true && !w.fixture.shadow.textContent.includes('Urungkan edit'), 'undo button did not clear after rollback');
+      w.fixture.actions.skip(item);
+    });
+    await check(`${provider}: handoff supports intent modes and excludes session-touched files from hands-off guard`, async () => {
+      w.fixtureDirtyFiles = ['other-tab.js', 'demo.js'];
+      await w.fixture.actions.handoff('second_opinion');
+      assert(w.fixture.copiedText.includes('Mode: Second Opinion') && w.fixture.copiedText.includes('Second Opinion'), 'missing second_opinion preset');
+      assert(w.fixture.copiedText.includes('other-tab.js') && w.fixture.copiedText.includes('Hands-off'), 'missing dirty hands-off file');
+      const withTouched = w.ZT.handoff({ provider, workspace: 'ws', mode: 'fix_review', handsOffFiles: ['other-tab.js'], turns: [] });
+      assert(withTouched.includes('Mode: Review & Fix') && withTouched.length <= 6200, 'fix_review mode exceeded budget or missing header');
+      w.fixtureDirtyFiles = [];
+    });
+    await check(`${provider}: activeOnly blocks skips old responses even with many receipts`, () => {
+      const oldResp = doc.createElement('div');
+      if (provider === 'gemini') oldResp.innerHTML = '<model-response><message-content><pre><code>OLD_CODE</code></pre></message-content></model-response>';
+      else if (provider === 'claude') { oldResp.setAttribute('data-is-streaming', 'false'); oldResp.innerHTML = '<div class="font-claude-response"><pre><code>OLD_CODE</code></pre></div>'; }
+      else { oldResp.setAttribute('data-message-author-role', 'assistant'); oldResp.innerHTML = '<pre><code>OLD_CODE</code></pre>'; }
+      const ed = adapter.editor(); ed.parentElement.insertBefore(oldResp, ed);
+      w.fixture.addUser('Current human prompt');
+      for (let i = 0; i < 8; i++) w.fixture.addUser(`[TOOL_RESULT id="hist_${i}" status="OK"]\nok`);
+      w.fixture.addAssistant({ id: 'active_after_receipts', tool: 'list_files', args: {} });
+      const activeTexts = adapter.blocks({ activeOnly: true }).map(b => b.text);
+      assert(!activeTexts.includes('OLD_CODE'), 'activeOnly included historical response');
+      assert(activeTexts.some(t => t.includes('active_after_receipts')), 'activeOnly missed active response after >6 receipts');
+      oldResp.remove();
+    });
   }
   document.title = `${failed ? 'FAIL' : 'PASS'}: ${passed} browser checks`;
   output.className = failed ? 'fail' : 'pass';

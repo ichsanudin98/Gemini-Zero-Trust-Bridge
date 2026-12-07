@@ -17,9 +17,9 @@ header { padding:16px 18px 12px; background:#1a2225; }
 button { font:inherit; font-size:14px; font-weight:600; color:var(--ink); border:1px solid #617872; background:transparent; border-radius:7px; padding:9px 12px; cursor:pointer; transition:background-color .15s, border-color .15s; }
 button:hover { background:#252c30; }
 button:disabled { opacity:.55; cursor:not-allowed; }
-button:focus-visible,textarea:focus-visible,input:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
 .plain,#min,#pause,#off { border:0; color:var(--muted); background:transparent; font-size:13px; padding:7px 9px; }
-.tools button { border:1px solid #3c4b4f; background:#222c30; color:var(--ink); font-size:13px; padding:6px 12px; border-radius:7px; }
+.tools button,.tools select { border:1px solid #3c4b4f; background:#222c30; color:var(--ink); font:inherit; font-size:13px; font-weight:600; padding:6px 10px; border-radius:7px; }
 #min { font-size:19px; width:34px; height:34px; padding:0; }
 .tools button:hover { background:#2c383a; border-color:#617872; }
 #min:hover,#pause:hover,#off:hover,.plain:hover { background:#2c383a; color:var(--ink); }
@@ -84,7 +84,7 @@ input { accent-color:var(--accent); }
 @media(prefers-reduced-motion:reduce) { button { transition:none; } }
 </style><section class="panel" aria-label="Zero Trust Bridge">
     <header><div class="row"><div class="brand grow"><img id="brandIcon" alt=""><div class="grow"><div id="title">Zero Trust Bridge</div><div id="workspace" class="muted"></div></div></div><button id="min" aria-label="Minimalkan panel" aria-expanded="true">−</button></div>
-      <div class="tools"><button id="prompt">Prompt</button><button id="handoff">Handoff</button></div></header>
+      <div class="tools"><button id="prompt">Prompt</button><button id="handoff">Handoff</button><select id="handoffMode" aria-label="Mode handoff"><option value="handoff">Lanjutkan</option><option value="second_opinion">Second Opinion</option><option value="fix_review">Review &amp; Fix</option></select></div></header>
     <div id="expand">
       <div class="section row" id="auto"><span id="autoSummary" class="grow"></span><button id="pause">Jeda</button><button id="off">Off</button></div>
       <div class="section row tabs"><button id="pending" aria-pressed="true">Aktivitas</button><button id="logs" aria-pressed="false">Riwayat</button><span class="grow"></span><button id="clear">Lewati semua</button></div>
@@ -160,7 +160,7 @@ input { accent-color:var(--accent); }
     }
   }
   on('min', () => { minimized = !minimized; applyMinimized(); saveAppearance(); });
-  on('prompt', actions.prompt); on('handoff', actions.handoff); on('pause', actions.pause); on('off', actions.off);
+  on('prompt', actions.prompt); on('handoff', () => actions.handoff($('handoffMode').value)); on('pause', actions.pause); on('off', actions.off);
   on('diagnostics', () => { diagnosticsOpen = !diagnosticsOpen; $('diagPanel').classList.toggle('hidden', !diagnosticsOpen); actions.refresh(); });
   on('pending', () => { mode = 'pending'; actions.refresh(); }); on('logs', () => { mode = 'logs'; actions.refresh(); });
   on('clear', () => actions.clear(mode)); on('saveNotes', () => actions.notes($('notes').value));
@@ -179,6 +179,7 @@ input { accent-color:var(--accent); }
   }
   const tabLabel = (id, text, count) => { $(id).replaceChildren(document.createTextNode(text), el('span', String(count), 'count')); };
   const toolsBar = shadow.querySelector('.tools'), tabsBar = shadow.querySelector('.tabs');
+  let lastBodyKey = '';
   function render({ adapter, state, queue, logs, auto, diagnostics, notes }) {
     $('title').textContent = 'Zero Trust Bridge';
     $('workspace').textContent = state.bound ? `${state.workspace} · ${adapter.name} · :${state.port}${state.dockerMode ? ' · Docker' : ''}` : 'Belum terhubung';
@@ -192,16 +193,34 @@ input { accent-color:var(--accent); }
     $('autoSummary').textContent = `${!autoOn ? 'Otomatisasi mati' : auto.paused ? auto.pauseKind === 'manual' ? 'Dijeda' : 'Perlu perhatian' : auto.waiting ? auto.waiting.reason : ZT.policyLabel(p)}${p.maxSteps > 0 ? ` · ${auto.steps}/${p.maxSteps}` : ''}${auto.paused && autoOn ? ` · ${auto.reason || 'Periksa hasil atau draft.'}` : ''}`;
     $('pause').textContent = auto.paused ? 'Lanjutkan' : 'Jeda';
     $('pause').hidden = !autoOn; $('off').hidden = !autoOn;
-    const diagText = `Provider: ${diagnostics.provider} | Build: ${diagnostics.build || 'unknown'} | Editor: ${diagnostics.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diagnostics.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diagnostics.responses} | Generating: ${diagnostics.generating ? 'ya' : 'tidak'} | Draft: ${diagnostics.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diagnostics.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diagnostics.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
-    $('diagPanel').textContent = diagText;
+    let diagText = '';
+    if (diagnosticsOpen || !state.bound) {
+      const diag = typeof diagnostics === 'function' ? diagnostics() : diagnostics;
+      diagText = `Provider: ${diag.provider} | Build: ${diag.build || 'unknown'} | Editor: ${diag.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diag.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diag.responses} | Generating: ${diag.generating ? 'ya' : 'tidak'} | Draft: ${diag.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diag.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diag.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
+      $('diagPanel').textContent = diagText;
+    }
     tabLabel('pending', 'Aktivitas', queue.items.size); tabLabel('logs', 'Riwayat', logs.length);
     $('pending').setAttribute('aria-pressed', String(mode === 'pending')); $('logs').setAttribute('aria-pressed', String(mode === 'logs'));
     $('clear').textContent = mode === 'pending' ? 'Lewati semua' : 'Hapus riwayat';
     $('clear').classList.toggle('hidden', mode === 'pending' ? !queue.items.size : !logs.length);
     const nextScope = JSON.stringify([state.bindingId, state.workspaceId, state.provider, state.conversationId, state.path]);
+    const queueKey = [...queue.items.values()].map(item => [item.call.id, item.call.args, item.state, item.error || '', item.deliveryPhase || '', Boolean(item.confirmed), Boolean(item.undone), Boolean(item.inserting), Boolean(item.sendDispatched), Boolean(item.pendingDraft), Boolean(item.preview), Boolean(item.result), Boolean(item.result?.ok), item.result?.error || '']);
+    const logsKey = `${logs.length}:${logs[0]?.call?.id || ''}:${logs.map(l => l.undone ? 1 : 0).join('')}`;
+    const nextBodyKey = JSON.stringify([nextScope, Boolean(state.bound), mode, diagnosticsOpen && !state.bound ? diagText : diagnosticsOpen, p, Boolean(state.allowGitWrite), auto.paused, auto.pauseKind, auto.reason || '', auto.waiting?.kind || '', auto.waiting?.reason || '', queueKey, logsKey]);
+    if (nextBodyKey === lastBodyKey) {
+      for (const badge of $('body').querySelectorAll('.badge[data-elapsed-for]')) {
+        const item = queue.items.get(badge.dataset.elapsedFor);
+        if (item && ['RUNNING', 'PREVIEWING'].includes(item.state)) {
+          const elapsed = item.startedAt ? Math.floor((Date.now() - item.startedAt) / 1000) : 0;
+          badge.textContent = `${states[item.state] || item.state}${elapsed >= 1 ? ` (${elapsed} dtk)` : ''}`;
+        }
+      }
+      return;
+    }
     const savedView = nextScope === renderScope ? rememberBody() : { focus: null, scroll: 0 };
     if (nextScope !== renderScope) entryViews.clear();
     renderScope = nextScope;
+    lastBodyKey = nextBodyKey;
     const body = $('body'); body.replaceChildren();
     if (!state.bound) {
       const box = el('div', undefined, 'unbound');
@@ -232,21 +251,32 @@ input { accent-color:var(--accent); }
           const symbol = el('div', failed ? '!' : '✓', 'status-icon'); symbol.setAttribute('aria-hidden', 'true'); card.append(symbol);
           card.append(el('h3', item.syncProgress ? 'Progres terbaru siap' : item.formatError ? 'Format request tidak valid' : item.rejected ? 'Permintaan ditolak' : failed ? 'Permintaan belum berhasil' : item.result.unchanged ? 'File tidak berubah' : ZT.editTools.has(item.call.tool) ? 'Perubahan diterapkan' : 'Hasil siap', 'status-title'));
           if (!item.formatError) card.append(el('p', target, 'muted'));
-          if (failed) card.append(el('p', item.result.error || item.error || 'Periksa detail error.', 'error-reason'));
+          if (failed) {
+            const errText = item.result.error || item.error || 'Periksa detail error.';
+            card.append(el('p', errText, 'error-reason'));
+            const hint = ZT.errorHint?.(errText);
+            if (hint) card.append(el('p', `Petunjuk: ${hint}`, 'muted'));
+          }
           const delivery = item.deliveryPhase || (item.pendingDraft ? 'Hasil sudah dicoba dimasukkan. Isi draft belum terverifikasi lengkap.' : '') || (delivered ? item.sendDispatched ? 'Menunggu konfirmasi pesan terkirim. Diperiksa otomatis tanpa mengirim ulang.' : `${failed ? 'Error' : 'Hasil'} sudah masuk draft ${adapter.name}. Kirim di chat untuk melanjutkan.` : `${failed ? 'Error' : 'Hasil'} siap dimasukkan ke chat${failed ? ' agar AI dapat memperbaiki permintaannya' : ''}.`);
           card.append(el('p', delivery, 'delivery'));
         } else {
           const heading = el('div', undefined, 'activity-title');
           const elapsed = item.startedAt && ['RUNNING', 'PREVIEWING'].includes(item.state) ? Math.floor((Date.now() - item.startedAt) / 1000) : 0;
           const stateBadge = item.state === 'PENDING' ? pendingLabel : `${states[item.state] || item.state}${elapsed >= 1 ? ` (${elapsed} dtk)` : ''}`;
-          heading.append(el('h3', labels[item.call.tool] || item.call.tool), el('span', stateBadge, 'badge')); card.append(heading, el('div', target, 'target'));
+          const badge = el('span', stateBadge, 'badge');
+          if (['RUNNING', 'PREVIEWING'].includes(item.state)) badge.dataset.elapsedFor = item.call.id;
+          heading.append(el('h3', labels[item.call.tool] || item.call.tool), badge); card.append(heading, el('div', target, 'target'));
           if (item.state === 'PENDING' && queuedAuto && awaitingReceipt) card.append(el('p', 'Menunggu hasil sebelumnya tercatat terkirim. Akan lanjut otomatis.', 'muted'));
           if (item.call.tool === 'run_command') {
             const kind = ZT.commandKind(item.call);
             const reason = kind === 'manual' ? 'Perintah ini membutuhkan persetujuan, meskipun otomatisasi aktif.' : ['task', 'git-local'].includes(kind) && !p.autoTasks ? 'Perintah rutin. Aktifkan Baca + edit atau opsi perintah rutin di popup agar berjalan otomatis.' : kind === 'git-local' && !state.allowGitWrite ? 'Izinkan perubahan Git lokal pada Akses perintah agar add/commit dapat otomatis.' : kind === 'task' && !ZT.autoEligible(item.call, p, state) ? 'Toolchain perintah ini belum diizinkan pada workspace.' : '';
             if (reason) card.append(el('p', reason, 'muted'));
           }
-          if (item.error) card.append(el('p', item.error, 'error-reason'));
+          if (item.error) {
+            card.append(el('p', item.error, 'error-reason'));
+            const hint = ZT.errorHint?.(item.error);
+            if (hint) card.append(el('p', `Petunjuk: ${hint}`, 'muted'));
+          }
         }
         if (item.preview) {
           if (completed) { const details = el('details'); details.append(el('summary', 'Lihat perubahan'), renderDiff(item.preview.diff)); card.append(details); }
@@ -283,6 +313,7 @@ input { accent-color:var(--accent); }
         const more = el('details'); more.append(el('summary', 'Lainnya'));
         const extra = el('div', undefined, 'row');
         if (item.result) extra.append(button('Salin hasil', () => actions.copy(item)), button('Unduh .txt', () => actions.download(item)));
+        if (item.result?.ok && item.result?.undoId && !item.undone) extra.append(button('Urungkan edit', () => actions.undo(item), 'danger', busy));
         if (item.preview) extra.append(button('Unduh diff', () => actions.downloadDiff(item), '', busy));
         extra.append(button('Lewati', () => actions.skip(item), '', busy)); more.append(extra);
         card.append(row, more); body.append(card);
@@ -292,10 +323,19 @@ input { accent-color:var(--accent); }
       for (const log of logs) {
         const details = el('details', undefined, 'card');
         details.dataset.entry = `log:${log.call.id}`;
-        details.append(el('summary', `${historyStates[log.status] || log.status} · ${labels[log.call.tool] || log.call.tool} · ${log.time}${log.isAuto ? ' · otomatis' : ''}`), el('pre', JSON.stringify(log.call.args, null, 2)), el('pre', log.formatted || log.error || ''));
+        const summary = el('summary', `${historyStates[log.status] || log.status} · ${labels[log.call.tool] || log.call.tool} · ${log.time}${log.isAuto ? ' · otomatis' : ''}${log.undone ? ' · dikembalikan' : ''}`);
+        const contentSlot = el('div');
         const row = el('div', undefined, 'row');
         row.append(button('Masukkan ke draft', () => actions.reinsert(log), 'blue'), button('Salin hasil', () => actions.copy(log)), button('Unduh .txt', () => actions.download(log)));
-        details.append(row); body.append(details);
+        if (log.undoId && !log.undone) row.append(button('Urungkan edit', () => actions.undo(log), 'danger'));
+        const hydrate = () => {
+          if (details.dataset.hydrated) return;
+          details.dataset.hydrated = '1';
+          contentSlot.append(el('pre', JSON.stringify(log.call.args, null, 2)), el('pre', log.formatted || log.error || ''));
+        };
+        details.addEventListener('toggle', () => { if (details.open) hydrate(); });
+        details.append(summary, contentSlot, row); body.append(details);
+        if (entryViews.get(details.dataset.entry)?.details?.[0]?.[1]) hydrate();
       }
     }
     restoreBody(savedView);

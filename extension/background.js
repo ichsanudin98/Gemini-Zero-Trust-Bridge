@@ -160,6 +160,15 @@ async function handle(msg, sender) {
     if (new URL(tab.url).origin !== sender.origin) throw new Error('Provider berubah.');
     return { ok: true, state: stateFor(await getStore(), sender, tab.url) };
   }
+  if (msg.type === 'SET_TAB_ATTENTION') {
+    if (!sender.tab?.id) return { ok: true };
+    const level = msg.level === 'error' ? 'error' : msg.level === 'warn' ? 'warn' : '';
+    try {
+      await chrome.action.setBadgeText({ tabId: sender.tab.id, text: level ? '!' : '' });
+      if (level) await chrome.action.setBadgeBackgroundColor({ tabId: sender.tab.id, color: level === 'error' ? '#c94a4a' : '#d9822b' });
+    } catch { /* Badge API optional in headless or restricted contexts. */ }
+    return { ok: true };
+  }
   const { state, session } = await tabContext(sender, msg.context);
   if (msg.type === 'DISABLE_AUTO_EMERGENCY') {
     await updateStore(store => {
@@ -188,6 +197,19 @@ async function handle(msg, sender) {
     return result;
   }
   if (msg.type === 'GET_SKILLS') return session.skills ? callServer(session, '/skills') : { ok: false, error: 'Restart server terbaru untuk skills lokal.' };
+  if (msg.type === 'GET_HANDOFF_CONTEXT') {
+    try {
+      const res = await callServer(session, '/handoff-context', { context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: crypto.randomUUID() } });
+      return res.ok ? res : { ok: true, dirtyFiles: [] };
+    } catch { return { ok: true, dirtyFiles: [] }; }
+  }
+  if (msg.type === 'UNDO_EDIT') {
+    if (typeof msg.undoId !== 'string' || !msg.undoId) throw new Error('ID rollback tidak valid.');
+    const result = await callServer(session, '/undo', { undoId: msg.undoId,
+      context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: crypto.randomUUID() } });
+    await tabContext(sender, msg.context);
+    return result;
+  }
   if (msg.type === 'GET_HISTORY') return { ok: true, history: (await getStore()).histories[scope(state)] || { seen: [], logs: [], notes: '', logEpoch: 0 } };
   if (msg.type === 'SAVE_HISTORY') {
     if (!Array.isArray(msg.seen) || !Array.isArray(msg.logs) || JSON.stringify(msg).length > 900000) throw new Error('Riwayat terlalu besar/tidak valid.');

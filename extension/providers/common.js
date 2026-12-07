@@ -1,11 +1,16 @@
 ZT.createAdapter = (config, doc = document, loc = location) => {
   const visible = el => {
-    if (!el?.isConnected || !el.getBoundingClientRect().width || !el.getBoundingClientRect().height || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
-    for (let node = el; node?.nodeType === 1; node = node.parentElement) {
-      const style = doc.defaultView.getComputedStyle(node);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return false;
+    if (!el?.isConnected || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+    if (typeof el.checkVisibility === 'function') {
+      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    } else {
+      for (let node = el; node?.nodeType === 1; node = node.parentElement) {
+        const style = doc.defaultView.getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return false;
+      }
     }
-    return true;
+    const rect = el.getBoundingClientRect();
+    return Boolean(rect.width && rect.height);
   };
   const enabled = el => visible(el) && !el.disabled && !el.readOnly && !el.closest('[aria-disabled="true"]');
   const first = (selectors) => selectors.flatMap(s => [...doc.querySelectorAll(s)]).find(visible) || null;
@@ -191,17 +196,54 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     return { ok: false, retryable: true, waitKind: 'send', error: 'Menunggu tombol Kirim siap…' };
   }
   const nonContent = 'button, script, style, [aria-hidden="true"]:not(.query-text-line), .cdk-visually-hidden, .sr-only, .visually-hidden, [class*="screen-reader"]';
+  const userTextCache = new WeakMap();
   const userText = node => {
-    const content = (node.querySelector('.query-text') || node).cloneNode(true);
-    content.querySelectorAll(nonContent).forEach(el => el.remove());
-    return text(content).trim();
+    if (!node) return '';
+    if ('value' in node) return String(node.value || '').trim();
+    const contentNode = node.querySelector('.query-text') || node;
+    const cacheable = !node.isContentEditable;
+    const raw = cacheable ? (contentNode.textContent || '') : '';
+    const cached = cacheable ? userTextCache.get(node) : null;
+    if (cached && cached.contentNode === contentNode && cached.raw === raw) return cached.value;
+    let value;
+    if (!contentNode.querySelector(nonContent)) value = text(contentNode).trim();
+    else {
+      const content = contentNode.cloneNode(true);
+      content.querySelectorAll(nonContent).forEach(el => el.remove());
+      value = text(content).trim();
+    }
+    if (cacheable) userTextCache.set(node, { contentNode, raw, value });
+    return value;
+  };
+  const lastHumanUser = () => {
+    const users = userNodes();
+    for (let i = users.length - 1; i >= 0; i--) {
+      if (!ZT.deliveryReceipt(userText(users[i]))) return users[i];
+    }
+    return null;
+  };
+  const isResponseActive = (response, anchorUser, responses) => {
+    if (!response?.isConnected) return false;
+    return anchorUser ? Boolean(anchorUser.compareDocumentPosition(response) & 4) : response === responses.at(-1);
   };
   // A unique matching receipt appearing after dispatch is authoritative even if
   // the provider reuses a user node or detaches the preceding assistant response.
   // An already-present match cannot confirm a fresh send after a history rerender.
-  const captureDelivery = expected => ({ alreadyPresent: userNodes().some(node => ZT.matchesDelivery(userText(node), expected)) });
-  const findDelivery = (expected, snapshot) => snapshot && !snapshot.alreadyPresent
-    ? userNodes().find(node => ZT.matchesDelivery(userText(node), expected)) || null : null;
+  const captureDelivery = expected => {
+    const users = userNodes();
+    for (let i = users.length - 1; i >= 0; i--) {
+      if (ZT.matchesDelivery(userText(users[i]), expected)) return { alreadyPresent: true };
+    }
+    return { alreadyPresent: false };
+  };
+  const findDelivery = (expected, snapshot) => {
+    if (!snapshot || snapshot.alreadyPresent) return null;
+    const users = userNodes();
+    for (let i = users.length - 1; i >= 0; i--) {
+      if (ZT.matchesDelivery(userText(users[i]), expected)) return users[i];
+    }
+    return null;
+  };
   return {
     id: config.id, name: config.name,
     capabilities: { scan: true, insert: true, autoSend: true, handoff: true },
@@ -213,23 +255,29 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     },
     editor, isEditor, isGenerating: busy, responseNodes, userNodes,
     // Tool results are continuations of the same task, not a new user request.
-    requestIsActive: response => {
-      if (!response?.isConnected) return false;
-      const user = userNodes().filter(node => !ZT.deliveryReceipt(userText(node))).at(-1);
-      return user ? Boolean(user.compareDocumentPosition(response) & 4) : response === responseNodes().at(-1);
-    },
+    requestIsActive: response => isResponseActive(response, lastHumanUser(), responseNodes()),
     userText, captureDelivery, findDelivery,
     afterNewUser: (response, oldUsers) => {
       const latest = userNodes().at(-1);
       return Boolean(latest && (oldUsers instanceof Map ? oldUsers.get(latest) !== userText(latest) : !oldUsers.has(latest)) && (latest.compareDocumentPosition(response) & 4));
     },
     isSendTarget: (target) => { const btn = sendButton(); return Boolean(btn && (target === btn || btn.contains(target))); },
-    blocks: () => responseNodes().flatMap((response, index, all) => [...response.querySelectorAll('pre code, code')]
-      .filter(block => !block.parentElement?.closest('code'))
-      .map(block => ({ block, response, latest: index === all.length - 1, text: block.textContent?.trim() || '' }))),
-    turns: () => [...doc.querySelectorAll(config.turns)].filter(visible).map(el => ({
-      role: el.matches(config.users) ? 'USER' : 'ASSISTANT', text: (el.innerText || el.textContent || '').trim(),
-    })),
+    blocks: ({ activeOnly = false } = {}) => {
+      const responses = responseNodes();
+      const target = activeOnly ? (() => { const anchor = lastHumanUser(); return responses.filter(r => isResponseActive(r, anchor, responses)); })() : responses;
+      return target.flatMap((response, index, all) => [...response.querySelectorAll('pre code, code')]
+        .filter(block => !block.parentElement?.closest('code'))
+        .map(block => ({ block, response, latest: index === all.length - 1, text: block.textContent?.trim() || '' })));
+    },
+    turns: ({ limit = 24 } = {}) => {
+      const all = [...doc.querySelectorAll(config.turns)], out = [];
+      for (let i = all.length - 1; i >= 0 && out.length < limit; i--) {
+        const el = all[i];
+        if (!visible(el)) continue;
+        out.push({ role: el.matches(config.users) ? 'USER' : 'ASSISTANT', text: (el.innerText || el.textContent || '').trim() });
+      }
+      return out.reverse();
+    },
     diagnostics: () => ({ provider: config.name, build: BUILD_VERSION, editor: Boolean(editor()), send: Boolean(sendButton()),
       delivery: lastDeliveryDiagnostic, responses: responseNodes().length, generating: busy(), draft: Boolean(editor() && text(editor()).trim()),
       capabilities: { scan: true, insert: Boolean(editor()), autoSend: Boolean(editor() && sendButton()), handoff: true } }),

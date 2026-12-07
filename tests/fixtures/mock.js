@@ -54,7 +54,9 @@ globalThis.chrome = { storage: { local: { get: async key => ({ [key]: structured
         journal.events.push({ revision: journal.cursor.revision, tool: msg.call.tool, target: msg.call.args.filePath || 'command', status: 'ok', author: { provider: fixtureProvider, conversationId: location.pathname } });
         return { ok: true, output: 'fixture mutation completed', progressCursor: { ...journal.cursor } };
       }
-      fixtureExecutions++; if (msg.call.tool === 'run_command' && fixtureCommandError) return { ok: false, error: fixtureCommandError, exitCode: 2 }; if (msg.call.tool === 'read_skill') return { ok: true, output: 'Read the relevant files, review the change, and verify the result.', skill: { name: 'fixture-review' } }; return { ok: true, output: 'fixture output', fileHash: 'test-hash' }; }
+      fixtureExecutions++; if (msg.call.tool === 'run_command' && fixtureCommandError) return { ok: false, error: fixtureCommandError, exitCode: 2 }; if (msg.call.tool === 'read_skill') return { ok: true, output: 'Read the relevant files, review the change, and verify the result.', skill: { name: 'fixture-review' } }; return { ok: true, output: 'fixture output', fileHash: 'test-hash', ...(ZT.editTools.has(msg.call.tool) ? { undoId: `undo-${msg.call.id}` } : {}) }; }
+    if (msg.type === 'GET_HANDOFF_CONTEXT') return { ok: true, dirtyFiles: globalThis.fixtureDirtyFiles || [] };
+    if (msg.type === 'UNDO_EDIT') return { ok: true, filePath: 'demo.js', fileHash: 'prev-hash', deleted: false };
     return { ok: true };
   },
 } };

@@ -1,6 +1,7 @@
 import http from 'node:http';
 import '../extension/core/command-policy.js';
 import '../extension/core/protocol.js';
+import '../extension/core/redaction.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,7 +51,8 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
   const progress = workspaceProgress(ws.id, { directory: progressDirectory, owner: serverId });
   let profile = 'strict', toolchains = [], allowGitWrite = false, readTimestamps = [], actionTimestamps = [], tail = Promise.resolve();
   // Never evict execution IDs: at capacity fail closed until server restart.
-  const requests = new Map(), previews = new Map();
+  const requests = new Map(), previews = new Map(), undos = [];
+  let undoBytes = 0;
   const status = () => ({ ok: true, protocolVersion: 2, workspace: path.basename(ws.root), workspaceId: ws.id, serverId,
     progressCursor: progress.cursor(), progress: true, skills: true, profile, toolchains: [...toolchains], allowGitWrite, allowedCommands: allowedCommands({ toolchains }), dockerMode: Boolean(dockerImage), commandTimeout });
   const audit = (event, detail) => log(`[${new Date().toISOString()}] ${event} ${JSON.stringify(detail)}`);
@@ -194,9 +196,15 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
               if (exts && !exts.has(path.extname(entry.relative).toLowerCase())) continue;
               let text;
               try { text = ws.read(entry.full, 256 * 1024); } catch { continue; }
-              for (const [i, line] of text.split(/\r?\n/).entries()) {
-                if ((args.caseSensitive ? line : line.toLowerCase()).includes(query)) results.push(`${entry.relative}:${i + 1}: ${line.trim().slice(0, 220)}${line.trim().length > 220 ? '…' : ''}`);
-                if (results.length >= targetCount) break;
+              const haystack = args.caseSensitive ? text : text.toLowerCase();
+              if (!haystack.includes(query)) continue;
+              const lines = text.split(/\r?\n/), needles = args.caseSensitive ? lines : haystack.split(/\r?\n/);
+              for (let i = 0; i < lines.length; i++) {
+                if (needles[i].includes(query)) {
+                  const trimmed = lines[i].trim();
+                  results.push(`${entry.relative}:${i + 1}: ${trimmed.slice(0, 220)}${trimmed.length > 220 ? '…' : ''}`);
+                  if (results.length >= targetCount) break;
+                }
               }
               if (results.length >= targetCount) break;
             }
@@ -210,7 +218,12 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
             previews.delete(body.approvalId);
             progress.record(context, { tool: body.tool, target: args.filePath.slice(0, 300), status: 'running', requestId: context.requestId }); tracked = true;
             ws.apply(approved.plan);
-            extra.fileHash = approved.plan.newHash;
+            const undoId = crypto.randomUUID();
+            const entry = { undoId, filePath: args.filePath, target: approved.plan.target, before: approved.plan.before,
+              baseHash: approved.plan.baseHash, newHash: approved.plan.newHash, bytes: Buffer.byteLength(approved.plan.before) };
+            undos.push(entry); undoBytes += entry.bytes;
+            while (undos.length > 25 || (undos.length > 1 && undoBytes > 5 * 1024 * 1024)) { undoBytes -= undos.shift().bytes; }
+            extra.fileHash = approved.plan.newHash; extra.undoId = undoId;
             output = `Berhasil ${body.tool}: ${args.filePath}\nSHA256: ${extra.fileHash}`;
             break;
           }
@@ -220,7 +233,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
             const result = await cli.execute(args.command, args.args || [], { profile, toolchains, allowGitWrite });
             if (tracked) { extra.progressCursor = progress.finish(context, context.requestId, { status: result.code === 0 ? 'ok' : 'error', exitCode: result.code }); tracked = false; }
             extra.exitCode = result.code;
-            output = `Exit code: ${result.code}\n${result.output || '(tanpa output)'}`;
+            output = `Exit code: ${result.code}\n${ZT.redactText(result.output || '(tanpa output)')}`;
             if (result.code !== 0) return { ok: false, error: clip(output), ...extra };
             break;
           }
@@ -233,8 +246,9 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
           try { progress.finish(context, context.requestId, { status: 'uncertain' }); }
           catch { return { ok: false, uncertain: true, error: 'Aksi sudah dimulai tetapi pencatatan progres gagal. Periksa keadaan workspace; jangan ulang aksi otomatis.' }; }
         }
-        audit('TOOL_FAIL', { tool: body.tool, requestId: context.requestId, error: err.message });
-        return { ok: false, error: err.message };
+        const safeErr = body.tool === 'run_command' ? ZT.redactText(err.message) : err.message;
+        audit('TOOL_FAIL', { tool: body.tool, requestId: context.requestId, error: safeErr });
+        return { ok: false, error: safeErr };
       }
     });
     requests.set(requestKey, { fingerprint, promise });
@@ -246,7 +260,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     res.end(JSON.stringify(body));
   }
-  const READ_ROUTES = new Set(['/health', '/progress', '/skills', '/result', '/diagnostics/delivery']);
+  const READ_ROUTES = new Set(['/health', '/progress', '/skills', '/result', '/diagnostics/delivery', '/handoff-context']);
   const server = http.createServer(async (req, res) => {
     try {
       if (req.headers.host !== `127.0.0.1:${server.address()?.port}` || !origins.has(req.headers.origin)) return send(res, 403, { ok: false, error: 'Host/Origin ditolak.' });
@@ -287,6 +301,10 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
         validateCall({ ...body, tool: 'read_progress', args: {} });
         return send(res, 200, { ok: true, ...progress.snapshot(body.sinceCursor, body.context) });
       }
+      if (req.url === '/handoff-context') {
+        validateCall({ ...body, tool: 'read_progress', args: {} });
+        return send(res, 200, { ok: true, dirtyFiles: await cli.dirtyFiles() });
+      }
       if (req.url === '/skills') return send(res, 200, { ok: true, ...skills.list(body) });
       if (req.url === '/health') return send(res, 200, status());
       if (req.url === '/config') {
@@ -302,6 +320,29 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
         return send(res, 200, status());
       }
       if (req.url === '/preview') return send(res, 200, preview(body));
+      if (req.url === '/undo') {
+        const context = validateCall({ ...body, tool: 'patch_file', args: { filePath: 'undo' } });
+        if (typeof body.undoId !== 'string' || !body.undoId) throw new Error('undoId wajib diisi.');
+        const job = tail.then(async () => {
+          const idx = undos.findIndex(entry => entry.undoId === body.undoId);
+          if (idx < 0) throw new Error('Data rollback tidak ditemukan atau sudah dipakai.');
+          const entry = undos[idx];
+          progress.record(context, { tool: 'undo_edit', target: entry.filePath.slice(0, 300), status: 'running', requestId: context.requestId });
+          try {
+            ws.rollback(entry);
+            undos.splice(idx, 1); undoBytes -= entry.bytes;
+            const progressCursor = progress.finish(context, context.requestId, { status: 'ok', fileHash: entry.baseHash });
+            audit('UNDO_OK', { filePath: entry.filePath, undoId: entry.undoId });
+            return { ok: true, filePath: entry.filePath, fileHash: entry.baseHash, deleted: entry.baseHash === 'missing', progressCursor };
+          } catch (err) {
+            try { progress.finish(context, context.requestId, { status: 'error' }); } catch { /* ignore */ }
+            audit('UNDO_FAIL', { filePath: entry.filePath, undoId: entry.undoId, error: err.message });
+            return { ok: false, error: err.message };
+          }
+        });
+        tail = job.catch(() => {});
+        return send(res, 200, await job);
+      }
       if (req.url === '/result') {
         const c = validateCall(body), prior = requests.get(`${c.provider}:${c.conversationId}:${c.requestId}`);
         if (!prior) return send(res, 200, { ok: false, notFound: true, error: 'ID belum diterima server.' });
@@ -349,6 +390,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     console.log(`\nZERO TRUST BRIDGE v2 AKTIF\n  Bind       : http://127.0.0.1:${address.port}\n  Workspace  : ${fs.realpathSync(root.replace(/^~(?=$|[/\\])/, os.homedir()))}\n  Default    : strict | git READ-ONLY\n  Timeout    : ${commandTimeout} ms\n  Docker     : ${get('--docker') || 'OFF (build tools execute trusted project code on host)'}\n  Token      : ${bridge.token}\n  Koneksi    : ztbridge:v1:${address.port}:${bridge.token}\n`);
   } catch (err) {
     if (bridge) await bridge.close().catch(() => {});
-    console.error(err.message); process.exitCode = 1;
+    const msg = err.code === 'EADDRINUSE'
+      ? `EADDRINUSE: Port ${get('--port', '43110')} sudah dipakai proses lain. Gunakan --port lain atau hentikan server sebelumnya.`
+      : err.message;
+    console.error(msg); process.exitCode = 1;
   }
 }

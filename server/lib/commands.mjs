@@ -36,7 +36,11 @@ export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChi
       else output.push(chunk);
     };
     child.stdout.on('data', collect); child.stderr.on('data', collect);
-    child.once('error', err => { clearTimeout(timer); reject(err); });
+    child.once('error', err => {
+      clearTimeout(timer);
+      if (err.code === 'ENOENT') reject(new Error(`Perintah "${bin}" tidak ditemukan (ENOENT). Pastikan terpasang di PATH atau ubah toolchain di popup.`));
+      else reject(err);
+    });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
       if (failure) reject(failure);
@@ -172,6 +176,22 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
     return launch(bin, prepared);
   }
+  async function dirtyFiles() {
+    try {
+      await checkRepo();
+      const raw = await launch('git', [...gitPrefix, 'status', '--porcelain=v1', '-z', '-uall']);
+      if (raw.code !== 0 || !raw.output) return [];
+      const tokens = raw.output.split('\0'), files = [];
+      for (let i = 0; i < tokens.length && files.length < 40; i++) {
+        const entry = tokens[i];
+        if (!entry || entry.length < 4) continue;
+        const status = entry.slice(0, 2), filePath = entry.slice(3);
+        if (status[0] === 'R' || status[0] === 'C') i++;
+        try { files.push(explicitFile(filePath, { deleted: true })); } catch { /* skip sensitive or non-regular paths */ }
+      }
+      return [...new Set(files)];
+    } catch { return []; }
+  }
   async function preflight() {
     if (!dockerImage) return;
     try {
@@ -188,5 +208,5 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
     await Promise.all([...containers].map(name => run('docker', ['rm', '-f', name], { cwd: ws.root, timeout: 1500 }).catch(() => {})));
   }
-  return { execute, preflight, shutdown };
+  return { execute, preflight, shutdown, dirtyFiles };
 }
