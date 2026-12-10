@@ -6,4 +6,6 @@ ZT.adapters.chatgpt = () => ZT.createAdapter({
   streaming: '[data-message-author-role="assistant"][aria-busy="true"], [data-message-author-role="assistant"] .result-streaming',
   responses: '[data-message-author-role="assistant"]',
   turns: '[data-message-author-role="user"], [data-message-author-role="assistant"]', users: '[data-message-author-role="user"]',
+  fileInputs: ['form input[type="file"]', 'input[type="file"]'],
+  dropTargets: ['form', '#prompt-textarea'],
 });

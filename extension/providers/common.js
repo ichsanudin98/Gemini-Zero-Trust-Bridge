@@ -1,11 +1,16 @@
 ZT.createAdapter = (config, doc = document, loc = location) => {
   const visible = el => {
-    if (!el?.isConnected || !el.getBoundingClientRect().width || !el.getBoundingClientRect().height || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
-    for (let node = el; node?.nodeType === 1; node = node.parentElement) {
-      const style = doc.defaultView.getComputedStyle(node);
-      if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return false;
+    if (!el?.isConnected || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+    if (typeof el.checkVisibility === 'function') {
+      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    } else {
+      for (let node = el; node?.nodeType === 1; node = node.parentElement) {
+        const style = doc.defaultView.getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || style.opacity === '0') return false;
+      }
     }
-    return true;
+    const rect = el.getBoundingClientRect();
+    return Boolean(rect.width && rect.height);
   };
   const enabled = el => visible(el) && !el.disabled && !el.readOnly && !el.closest('[aria-disabled="true"]');
   const first = (selectors) => selectors.flatMap(s => [...doc.querySelectorAll(s)]).find(visible) || null;
@@ -77,7 +82,13 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     // still requires the complete payload before sending.
     if (requireEmpty && before.trim() && (matchesDraft(el, value) || ZT.matchesDelivery(before, value))) return verifyDraft(value, before, cancelled, true);
     if (requireEmpty && before.trim()) return { ok: false, retryable: true, waitKind: 'draft', error: 'Menunggu draft kamu kosong…' };
-    const expected = before ? `${before}\n${value}` : value;
+    const hasDraft = Boolean(before.trim());
+    const trailingEmptyBlock = el.isContentEditable && hasDraft && el.lastElementChild
+      && /^(P|DIV)$/.test(el.lastElementChild.nodeName) && !el.lastElementChild.textContent && before.endsWith('\n');
+    const chunk = !hasDraft || trailingEmptyBlock ? value : `\n${value}`;
+    const expected = !hasDraft ? value
+      : trailingEmptyBlock ? `${before.endsWith('\n\n') ? before.slice(0, -1) : before}${value}`
+      : `${before}\n${value}`;
     el.focus();
     if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
     if (editor() !== el || busy()) return waitingEditor();
@@ -89,21 +100,26 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
       setter.call(el, expected);
       el.dispatchEvent(new Event('input', { bubbles: true }));
     } else {
-      const range = doc.createRange(); range.selectNodeContents(el); range.collapse(false);
-      const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      const placeCaret = () => {
+        const range = doc.createRange();
+        range.selectNodeContents(trailingEmptyBlock ? el.lastElementChild : el);
+        range.collapse(false);
+        const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      };
+      placeCaret();
       let handled = false;
       // Gemini should receive a plain native edit before its clipboard pipeline
       // gets a chance to reinterpret Markdown/rich content. Never fall back if
       // an attempt consumed input or changed the draft, even partially.
       if (config.nativeInsert) {
         writeStrategy = 'native';
-        try { handled = doc.execCommand('insertText', false, before ? `\n${value}` : value); } catch { /* Untouched editor can use paste fallback. */ }
+        try { handled = doc.execCommand('insertText', false, chunk); } catch { /* Untouched editor can use paste fallback. */ }
         handled = handled || !el.isConnected || editor() !== el || text(el) !== before;
       }
       if (!handled && !cancelled() && !busy()) {
         writeStrategy = 'paste';
         try {
-          const transfer = new DataTransfer(); transfer.setData('text/plain', before ? `\n${value}` : value);
+          const transfer = new DataTransfer(); transfer.setData('text/plain', chunk);
           const event = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true });
           el.dispatchEvent(event);
           await wait(250);
@@ -111,10 +127,9 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
         } catch { /* The native fallback is only safe on the same untouched editor. */ }
       }
       if (!handled && !config.nativeInsert && !cancelled() && el.isConnected && editor() === el && text(el) === before && !busy()) {
-        const range = doc.createRange(); range.selectNodeContents(el); range.collapse(false);
-        const selection = doc.getSelection(); selection.removeAllRanges(); selection.addRange(range); el.focus();
+        placeCaret(); el.focus();
         writeStrategy = 'native-fallback';
-        doc.execCommand('insertText', false, before ? `\n${value}` : value);
+        doc.execCommand('insertText', false, chunk);
       }
     }
     return verifyDraft(expected, before, cancelled);
@@ -180,21 +195,133 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     }
     return { ok: false, retryable: true, waitKind: 'send', error: 'Menunggu tombol Kirim siap…' };
   }
-  const nonContent = 'button, script, style, [aria-hidden="true"], .cdk-visually-hidden, .sr-only, .visually-hidden, [class*="screen-reader"]';
+  const nonContent = 'button, script, style, [aria-hidden="true"]:not(.query-text-line), .cdk-visually-hidden, .sr-only, .visually-hidden, [class*="screen-reader"]';
+  const userTextCache = new WeakMap();
   const userText = node => {
-    const content = (node.querySelector('.query-text') || node).cloneNode(true);
-    content.querySelectorAll(nonContent).forEach(el => el.remove());
-    return text(content).trim();
+    if (!node) return '';
+    if ('value' in node) return String(node.value || '').trim();
+    const contentNode = node.querySelector('.query-text') || node;
+    const cacheable = !node.isContentEditable;
+    const raw = cacheable ? (contentNode.textContent || '') : '';
+    const cached = cacheable ? userTextCache.get(node) : null;
+    if (cached && cached.contentNode === contentNode && cached.raw === raw) return cached.value;
+    let value;
+    if (!contentNode.querySelector(nonContent)) value = text(contentNode).trim();
+    else {
+      const content = contentNode.cloneNode(true);
+      content.querySelectorAll(nonContent).forEach(el => el.remove());
+      value = text(content).trim();
+    }
+    if (cacheable) userTextCache.set(node, { contentNode, raw, value });
+    return value;
+  };
+  const lastHumanUser = () => {
+    const users = userNodes();
+    for (let i = users.length - 1; i >= 0; i--) {
+      if (!ZT.deliveryReceipt(userText(users[i]))) return users[i];
+    }
+    return null;
+  };
+  const isResponseActive = (response, anchorUser, responses) => {
+    if (!response?.isConnected) return false;
+    return anchorUser ? Boolean(anchorUser.compareDocumentPosition(response) & 4) : response === responses.at(-1);
   };
   // A unique matching receipt appearing after dispatch is authoritative even if
   // the provider reuses a user node or detaches the preceding assistant response.
   // An already-present match cannot confirm a fresh send after a history rerender.
-  const captureDelivery = expected => ({ alreadyPresent: userNodes().some(node => ZT.matchesDelivery(userText(node), expected)) });
-  const findDelivery = (expected, snapshot) => snapshot && !snapshot.alreadyPresent
-    ? userNodes().find(node => ZT.matchesDelivery(userText(node), expected)) || null : null;
+  const captureDelivery = expected => {
+    const users = userNodes();
+    for (let i = users.length - 1; i >= 0; i--) {
+      if (ZT.matchesDelivery(userText(users[i]), expected)) return { alreadyPresent: true };
+    }
+    return { alreadyPresent: false };
+  };
+  const findDelivery = (expected, snapshot) => {
+    if (!snapshot || snapshot.alreadyPresent) return null;
+    const users = userNodes();
+    for (let i = users.length - 1; i >= 0; i--) {
+      if (ZT.matchesDelivery(userText(users[i]), expected)) return users[i];
+    }
+    return null;
+  };
+  const acceptsTextFile = input => {
+    const accept = String(input?.getAttribute('accept') || '').trim().toLowerCase();
+    if (!accept) return true;
+    return accept.split(',').map(part => part.trim()).some(token => token === '*/*' || token === 'text/*' || token === 'text/plain' || token === '.txt');
+  };
+  const findFileInput = el => {
+    const selectors = config.fileInputs?.length ? config.fileInputs : ['input[type="file"]'];
+    for (let node = el, depth = 0; node && node !== doc.body && node !== doc.documentElement && depth < 10; node = node.parentElement, depth++) {
+      for (const selector of selectors) {
+        const match = [...node.querySelectorAll(selector)].find(input => input.tagName === 'INPUT' && input.type === 'file' && !input.disabled && acceptsTextFile(input));
+        if (match) return match;
+      }
+    }
+    const pageInputs = [...new Set(selectors.flatMap(s => [...doc.querySelectorAll(s)]))]
+      .filter(input => input.tagName === 'INPUT' && input.type === 'file' && !input.disabled && acceptsTextFile(input));
+    return pageInputs.length === 1 ? pageInputs[0] : null;
+  };
+  async function attachFile(name, content, { type = 'text/plain', cancelled = () => false } = {}) {
+    const el = editor();
+    if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+    if (!el || busy()) return waitingEditor(busy() ? 'Menunggu AI selesai menjawab…' : undefined);
+    if (typeof DataTransfer !== 'function' || typeof File !== 'function') {
+      return { ok: false, retryable: false, unsupportedAttachment: true, fileName: name, error: 'Browser tidak mendukung lampiran file otomatis.' };
+    }
+    const cleanName = String(name || 'result.txt').replace(/[^\w.-]/g, '_');
+    const file = new File([String(content || '')], cleanName, { type });
+    const buildTransfer = () => { const dt = new DataTransfer(); dt.items.add(file); return dt; };
+    const input = findFileInput(el);
+    if (input) {
+      try {
+        const dt = buildTransfer();
+        input.files = dt.files;
+        if (input.files?.length) {
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          await wait(180);
+          if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+          return { ok: true, method: 'file-input', fileName: cleanName };
+        }
+      } catch { /* Fall back to drop/paste when synthetic file-input assignment is rejected. */ }
+    }
+    const dropCandidates = [...new Set([
+      ...(config.dropTargets || []).flatMap(selector => [...doc.querySelectorAll(selector)]).filter(target => visible(target) && (target === el || target.contains(el) || el.contains(target))),
+      el,
+    ])];
+    for (const target of dropCandidates) {
+      if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+      try {
+        const dt = buildTransfer();
+        const DragCtor = typeof DragEvent === 'function' ? DragEvent : Event;
+        target.dispatchEvent(new DragCtor('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        const overEvent = new DragCtor('dragover', { bubbles: true, cancelable: true, dataTransfer: dt });
+        if (!('dataTransfer' in overEvent)) Object.defineProperty(overEvent, 'dataTransfer', { value: dt });
+        target.dispatchEvent(overEvent);
+        const dropEvent = new DragCtor('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+        if (!('dataTransfer' in dropEvent)) Object.defineProperty(dropEvent, 'dataTransfer', { value: dt });
+        target.dispatchEvent(dropEvent);
+        if (overEvent.defaultPrevented && dropEvent.defaultPrevented) {
+          await wait(180);
+          if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+          return { ok: true, method: 'drop', fileName: cleanName };
+        }
+      } catch { /* Try next drop target. */ }
+    }
+    return { ok: false, retryable: false, unsupportedAttachment: true, fileName: cleanName,
+      error: 'Upload lampiran otomatis tidak tersedia di halaman ini. Klik Lampirkan file atau Unduh .txt.' };
+  }
+  const isSupersededTurn = source => {
+    if (!source?.isConnected) return true;
+    const responses = responseNodes();
+    if (!isResponseActive(source, lastHumanUser(), responses)) return true;
+    const sentAfter = userNodes().find(u => Boolean(source.compareDocumentPosition(u) & 4));
+    if (!sentAfter) return false;
+    return responses.some(r => r !== source && Boolean(sentAfter.compareDocumentPosition(r) & 4));
+  };
   return {
     id: config.id, name: config.name,
-    capabilities: { scan: true, insert: true, autoSend: true, handoff: true },
+    capabilities: { scan: true, insert: true, attach: true, autoSend: true, handoff: true },
     conversationPath: () => loc.pathname,
     summary: node => {
       const copy = node.cloneNode(true);
@@ -203,26 +330,33 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     },
     editor, isEditor, isGenerating: busy, responseNodes, userNodes,
     // Tool results are continuations of the same task, not a new user request.
-    requestIsActive: response => {
-      if (!response?.isConnected) return false;
-      const user = userNodes().filter(node => !ZT.deliveryReceipt(userText(node))).at(-1);
-      return user ? Boolean(user.compareDocumentPosition(response) & 4) : response === responseNodes().at(-1);
-    },
+    requestIsActive: response => isResponseActive(response, lastHumanUser(), responseNodes()),
+    isSupersededTurn,
     userText, captureDelivery, findDelivery,
     afterNewUser: (response, oldUsers) => {
       const latest = userNodes().at(-1);
       return Boolean(latest && (oldUsers instanceof Map ? oldUsers.get(latest) !== userText(latest) : !oldUsers.has(latest)) && (latest.compareDocumentPosition(response) & 4));
     },
     isSendTarget: (target) => { const btn = sendButton(); return Boolean(btn && (target === btn || btn.contains(target))); },
-    blocks: () => responseNodes().flatMap((response, index, all) => [...response.querySelectorAll('pre code, code')]
-      .filter(block => !block.parentElement?.closest('code'))
-      .map(block => ({ block, response, latest: index === all.length - 1, text: block.textContent?.trim() || '' }))),
-    turns: () => [...doc.querySelectorAll(config.turns)].filter(visible).map(el => ({
-      role: el.matches(config.users) ? 'USER' : 'ASSISTANT', text: (el.innerText || el.textContent || '').trim(),
-    })),
+    blocks: ({ activeOnly = false } = {}) => {
+      const responses = responseNodes();
+      const target = activeOnly ? (() => { const anchor = lastHumanUser(); return responses.filter(r => isResponseActive(r, anchor, responses)); })() : responses;
+      return target.flatMap((response, index, all) => [...response.querySelectorAll('pre code, code')]
+        .filter(block => !block.parentElement?.closest('code'))
+        .map(block => ({ block, response, latest: index === all.length - 1, text: block.textContent?.trim() || '' })));
+    },
+    turns: ({ limit = 24 } = {}) => {
+      const all = [...doc.querySelectorAll(config.turns)], out = [];
+      for (let i = all.length - 1; i >= 0 && out.length < limit; i--) {
+        const el = all[i];
+        if (!visible(el)) continue;
+        out.push({ role: el.matches(config.users) ? 'USER' : 'ASSISTANT', text: (el.innerText || el.textContent || '').trim() });
+      }
+      return out.reverse();
+    },
     diagnostics: () => ({ provider: config.name, build: BUILD_VERSION, editor: Boolean(editor()), send: Boolean(sendButton()),
       delivery: lastDeliveryDiagnostic, responses: responseNodes().length, generating: busy(), draft: Boolean(editor() && text(editor()).trim()),
-      capabilities: { scan: true, insert: Boolean(editor()), autoSend: Boolean(editor() && sendButton()), handoff: true } }),
-    insert, send,
+      capabilities: { scan: true, insert: Boolean(editor()), attach: Boolean(editor()), autoSend: Boolean(editor() && sendButton()), handoff: true } }),
+    insert, attachFile, send,
   };
 };

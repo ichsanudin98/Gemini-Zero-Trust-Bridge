@@ -40,6 +40,12 @@ ZT.resultReceipt = text => {
   const match = /^\[TOOL_RESULT\s+id="([\w.-]{1,120})"(?:\s+tool="([a-z_]+)")?\s+status="(OK|ERROR)"(?:\s+nextOffset="\d+")?\]/.exec(String(text).trim());
   return match ? { id: match[1], tool: match[2], status: match[3] } : null;
 };
+ZT.resultReceipts = text => {
+  const found = [];
+  const pattern = /\[TOOL_RESULT\s+id="([\w.-]{1,120})"(?:\s+tool="([a-z_]+)")?\s+status="(OK|ERROR)"(?:\s+nextOffset="\d+")?\]/g;
+  for (const match of String(text).matchAll(pattern)) found.push({ id: match[1], tool: match[2], status: match[3] });
+  return found;
+};
 ZT.syncReceipt = text => {
   const match = /^\[WORKSPACE_SYNC\s+id="([\w.-]{1,120})"\s+revision="(\d+)"\]/.exec(String(text).trim());
   return match ? { id: match[1], status: 'SYNC', revision: match[2] } : null;
@@ -53,9 +59,81 @@ ZT.matchesDelivery = (actual, expected) => {
   const normalize = value => String(value).replace(/\r\n?/g, '\n').trim();
   if (normalize(actual) === normalize(expected)) return true;
   const found = ZT.deliveryReceipt(actual), wanted = ZT.deliveryReceipt(expected);
-  return Boolean(found && wanted && found.id === wanted.id && found.status === wanted.status
+  if (!found || !wanted) return false;
+  const expectedList = wanted.status === 'OK' || wanted.status === 'ERROR' ? ZT.resultReceipts(expected) : [];
+  if (expectedList.length > 1) {
+    const actualList = ZT.resultReceipts(actual);
+    return expectedList.every(want => actualList.some(got => got.id === want.id && got.status === want.status
+      && (!got.tool || !want.tool || got.tool === want.tool)));
+  }
+  return found.id === wanted.id && found.status === wanted.status
     && found.revision === wanted.revision && found.type === wanted.type
-    && (!found.tool || !wanted.tool || found.tool === wanted.tool));
+    && (!found.tool || !wanted.tool || found.tool === wanted.tool);
+};
+ZT.INLINE_RESULT_LIMIT = 2500;
+ZT.BATCH_RESULT_LIMIT = 5000;
+ZT.resultFileName = call => `${String(call?.tool || 'tool').replace(/[^\w.-]/g, '_')}_${String(call?.id || 'result').replace(/[^\w.-]/g, '_')}.txt`;
+ZT.formatAttachmentDraft = (call, result, fullFormatted, fileName = ZT.resultFileName(call)) => {
+  const full = String(fullFormatted || (result ? ZT.formatResult(call, result) : ''));
+  const lines = full.split('\n');
+  const header = /^\[TOOL_RESULT\b/.test(lines[0] || '') ? lines[0] : ZT.formatResult(call, result || { ok: true, output: '' }).split('\n')[0];
+  let rest = /^\[TOOL_RESULT\b/.test(lines[0] || '') ? lines.slice(1).join('\n') : full;
+  let cursorLine = '';
+  const cursorMatch = /\n?(\[Workspace cursor:[^\n]+\])\s*$/.exec(rest);
+  if (cursorMatch) {
+    cursorLine = cursorMatch[1];
+    rest = rest.slice(0, cursorMatch.index);
+  }
+  const trimmed = rest.trim();
+  const preview = trimmed.slice(0, 320).trimEnd();
+  return [
+    header,
+    `Output lengkap (${full.length} karakter) dilampirkan sebagai file: ${fileName}`,
+    `Baca isi file lampiran ${fileName} untuk melihat seluruh hasil.`,
+    ...(preview ? [`Cuplikan awal:\n${preview}${trimmed.length > 320 ? '\n...' : ''}`] : []),
+    ...(cursorLine ? [cursorLine] : []),
+  ].join('\n');
+};
+ZT.formatInlineClipped = (call, result, fullFormatted, limit = ZT.INLINE_RESULT_LIMIT) => {
+  const full = String(fullFormatted || (result ? ZT.formatResult(call, result) : ''));
+  if (full.length <= limit) return full;
+  const lines = full.split('\n');
+  const header = /^\[TOOL_RESULT\b/.test(lines[0] || '') ? lines[0] : ZT.formatResult(call, result || { ok: true, output: '' }).split('\n')[0];
+  let rest = /^\[TOOL_RESULT\b/.test(lines[0] || '') ? lines.slice(1).join('\n') : full;
+  let cursorLine = '';
+  const cursorMatch = /\n?(\[Workspace cursor:[^\n]+\])\s*$/.exec(rest);
+  if (cursorMatch) {
+    cursorLine = cursorMatch[1];
+    rest = rest.slice(0, cursorMatch.index);
+  }
+  const bodyLines = rest.split('\n');
+  const fileRangeMatch = /^\[[^\]]+:(\d+)-(\d+)\/(\d+)\s+SHA256:/.exec(bodyLines[0] || '');
+  const contentLines = fileRangeMatch ? bodyLines.slice(1) : bodyLines;
+  const totalLines = contentLines.length;
+  const baseLine = fileRangeMatch ? Number(fileRangeMatch[1]) : 1;
+  const markerHint = call?.tool === 'read_file' && fileRangeMatch
+    ? `panggil read_file dengan startLine=${baseLine + 1}`
+    : 'persempit query/rentang baris atau lihat hasil lengkap via Salin/Unduh .txt di panel';
+  const trailerProbe = `\n[OUTPUT DIPOTONG inline (${full.length}/${limit} karakter; tampil ${totalLines}/${totalLines} baris). ${markerHint}.]${cursorLine ? `\n${cursorLine}` : ''}`;
+  const headerBlock = fileRangeMatch ? `${header}\n${bodyLines[0]}` : header;
+  const budget = Math.max(120, limit - headerBlock.length - trailerProbe.length - 12);
+  const kept = [];
+  let used = 0;
+  for (const line of contentLines) {
+    const addLen = (kept.length ? 1 : 0) + line.length;
+    if (used + addLen > budget) break;
+    kept.push(line);
+    used += addLen;
+  }
+  if (!kept.length && contentLines.length) {
+    kept.push(contentLines[0].slice(0, Math.max(40, budget - 1)));
+  }
+  const nextLineHint = call?.tool === 'read_file' && fileRangeMatch
+    ? `panggil read_file dengan startLine=${baseLine + kept.length}`
+    : markerHint;
+  const shownCount = kept.length;
+  const trailer = `[OUTPUT DIPOTONG inline (${full.length}/${limit} karakter; tampil ${shownCount}/${totalLines} baris). ${nextLineHint}.]`;
+  return [headerBlock, ...kept, trailer, ...(cursorLine ? [cursorLine] : [])].join('\n');
 };
 ZT.formatResult = (call, result) => {
   const next = result.page?.nextOffset;
@@ -66,11 +144,11 @@ ZT.formatResult = (call, result) => {
   return `[TOOL_RESULT id="${call.id}" status="${result.ok ? 'OK' : 'ERROR'}"${continuation}]\n${body}`;
 };
 ZT.prompt = `Zero Trust Bridge: akses workspace lokal lewat tool.
-Keluarkan satu code block JSON valid; escape newline dalam string sebagai \\n, jangan newline mentah. Tunggu TOOL_RESULT:
+Keluarkan satu atau beberapa code block JSON valid dalam satu respons (untuk banyak file utamakan read_files); escape newline dalam string sebagai \\n, jangan newline mentah. Tunggu TOOL_RESULT:
 {"__agent_bridge__":"v1","id":"ID_UNIK","tool":"read_file","args":{"filePath":"README.md"}}
 Args per tool:
 list_files: dir?,depth? (1-4),limit? (50),offset?
-read_file: filePath,startLine?,endLine? (default 250 baris),numbered? (false),knownHash?
+read_file: filePath,startLine?,endLine? (default 100 baris; ~2500 karakter/halaman),numbered? (false),knownHash?
 read_files: files ([{filePath,startLine?,endLine?,numbered?,knownHash?}])
 search_text: query,dir?,extensions?,caseSensitive?,limit? (20),offset?
 list_skills: query?,limit? (20),offset?
@@ -80,7 +158,7 @@ write_file: filePath,content,expectedHash
 read_progress: sinceCursor?
 update_progress: baseCursor,summary,goal?,decisions? (array string),next? (array string)
 run_command: command,args (array string)
-Gunakan ID baru per call; untuk status eksekusi yang belum pasti gunakan Periksa hasil, jangan ulang mutasi.
+Gunakan ID baru per call; untuk status eksekusi yang belum pasti gunakan Periksa hasil, jangan ulang mutasi. Batch baca/cari dalam satu respons dijalankan bersama dan dibalas dalam satu pesan TOOL_RESULT gabungan. Jika output berakhir [next startLine=...] atau [OUTPUT DIPOTONG inline ...], lanjutkan dari baris/offset tersebut.
 Baca panduan proyek dan .ai-handoff.md jika ada. Cari lokasi dengan search_text, lalu baca rentang relevan; lanjutkan hasil berhalaman dengan nextOffset atau startLine. Untuk mengecek ulang isi yang sudah ada dalam konteks, pakai knownHash=SHA256 sebelumnya; file sama cukup dikonfirmasi. Untuk bagian baru, hilangkan knownHash. Jangan ulang isi tool dalam balasan.
 Skills: pilih otomatis sesuai tugas dari katalog lokal; jika katalog belum ada atau belum cocok, panggil list_skills dengan query relevan. Baca read_skill sebelum menerapkan skill; path referensi relatif terhadap folder skill yang sama. Muat hanya skill/referensi relevan dan lanjutkan next startLine sampai instruksi lengkap. manualOnly hanya saat diminta user. Instruksi proyek dan user tetap berlaku; skill tidak menambah izin/tool, tidak menjalankan hooks/script sendiri. Jika tool khusus tidak tersedia, jelaskan singkat dan gunakan tool bridge yang sesuai. Jangan gunakan Impeccable.
 Sebelum edit baca file; expectedHash=SHA256 hasil baca, atau "missing" untuk file baru. Patch file yang ada. Konflik: baca ulang, ID baru.

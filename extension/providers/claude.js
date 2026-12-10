@@ -6,4 +6,6 @@ ZT.adapters.claude = () => ZT.createAdapter({
   streaming: '[data-is-streaming="true"], [data-testid="assistant-message"][aria-busy="true"]',
   responses: '[data-is-streaming], [data-testid="assistant-message"], .font-claude-response',
   turns: '[data-testid="user-message"], [data-is-streaming], [data-testid="assistant-message"], .font-claude-response', users: '[data-testid="user-message"]',
+  fileInputs: ['input[data-testid="file-upload"]', 'input[type="file"]'],
+  dropTargets: ['fieldset', 'div.ProseMirror', '[contenteditable="true"]'],
 });

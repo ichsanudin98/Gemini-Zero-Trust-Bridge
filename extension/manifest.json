@@ -39,6 +39,8 @@
         "core/queue.js",
         "core/command-policy.js",
         "core/automation.js",
+        "core/redaction.js",
+        "core/error-hints.js",
         "core/history.js",
         "providers/common.js",
         "providers/gemini.js",

@@ -381,6 +381,169 @@
       await new Promise(resolve => setTimeout(resolve, 2200));
       assert(!w.fixture.view.queue.items.has('fixture_draft'), 'old pending call readmitted');
     });
+    await check(`${provider}: redaction masks secrets linearly and strips them from handoff`, () => {
+      const sample = [
+        'sk-1234567890abcdefghij',
+        'Authorization: Bearer secretBearerToken99',
+        'https://alice:topsecret@example.com/api',
+        '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY-----',
+        'ghp_1234567890abcdefghij',
+      ].join('\n');
+      const once = w.ZT.redactText(sample);
+      assert(!/1234567890|secretBearerToken99|topsecret|MIIEvQIBADAN/.test(once), `secret leaked: ${once}`);
+      assert(w.ZT.redactText(once) === once, 'redaction not idempotent');
+      const large = 'tokentoken'.repeat(12000);
+      const t0 = performance.now();
+      const fast = w.ZT.redactText(large);
+      assert(fast === large && performance.now() - t0 < 500, 'non-linear redaction timing');
+      const handoff = w.ZT.handoff({ provider, workspace: 'ws', notes: 'API_KEY=ghp_1234567890abcdefghij\nhttps://hooks.slack.com/services/T000/B000/XXXX9999', turns: [] });
+      assert(!/ghp_1234567890|XXXX9999/.test(handoff) && handoff.includes('[redacted]'), 'handoff leaked secret');
+    });
+    await check(`${provider}: actionable error hints render cleanly for local bridge and draft failures`, async () => {
+      assert(w.ZT.errorHint('EADDRINUSE: Port 43110').includes('--port'), 'missing port hint');
+      assert(w.ZT.errorHint('Preflight Docker gagal').includes('--docker'), 'missing docker hint');
+      const item = (await w.fixture.view.queue.add({ id: 'hint_err', tool: 'run_command', args: { command: 'ls' } }, w.fixture.state())).item;
+      item.result = { ok: false, error: 'Perintah "pytest" tidak ditemukan (ENOENT).' };
+      item.state = 'READY'; w.fixture.actions.refresh();
+      assert(w.fixture.shadow.textContent.includes('Petunjuk:') && w.fixture.shadow.textContent.includes('PATH host'), 'widget missing actionable error hint');
+      w.fixture.actions.skip(item);
+    });
+    await check(`${provider}: Urungkan edit action rolls back edit and hides button once undone`, async () => {
+      const item = (await w.fixture.view.queue.add({ id: 'undo_edit_1', tool: 'write_file', args: { filePath: 'demo.js', content: 'x', expectedHash: 'missing' } }, w.fixture.state())).item;
+      item.result = { ok: true, output: 'Berhasil write_file: demo.js', undoId: 'undo-undo_edit_1' };
+      item.formatted = '[TOOL_RESULT id="undo_edit_1" status="OK"]\nOK';
+      item.state = 'READY'; w.fixture.actions.refresh();
+      assert(w.fixture.shadow.textContent.includes('Urungkan edit'), 'missing Urungkan edit button');
+      await w.fixture.actions.undo(item);
+      assert(item.undone === true && !w.fixture.shadow.textContent.includes('Urungkan edit'), 'undo button did not clear after rollback');
+      w.fixture.actions.skip(item);
+    });
+    await check(`${provider}: handoff supports intent modes and excludes session-touched files from hands-off guard`, async () => {
+      w.fixtureDirtyFiles = ['other-tab.js', 'demo.js'];
+      await w.fixture.actions.handoff('second_opinion');
+      assert(w.fixture.copiedText.includes('Mode: Second Opinion') && w.fixture.copiedText.includes('Second Opinion'), 'missing second_opinion preset');
+      assert(w.fixture.copiedText.includes('other-tab.js') && w.fixture.copiedText.includes('Hands-off'), 'missing dirty hands-off file');
+      const withTouched = w.ZT.handoff({ provider, workspace: 'ws', mode: 'fix_review', handsOffFiles: ['other-tab.js'], turns: [] });
+      assert(withTouched.includes('Mode: Review & Fix') && withTouched.length <= 6200, 'fix_review mode exceeded budget or missing header');
+      w.fixtureDirtyFiles = [];
+    });
+    await check(`${provider}: activeOnly blocks skips old responses even with many receipts`, () => {
+      const oldResp = doc.createElement('div');
+      if (provider === 'gemini') oldResp.innerHTML = '<model-response><message-content><pre><code>OLD_CODE</code></pre></message-content></model-response>';
+      else if (provider === 'claude') { oldResp.setAttribute('data-is-streaming', 'false'); oldResp.innerHTML = '<div class="font-claude-response"><pre><code>OLD_CODE</code></pre></div>'; }
+      else { oldResp.setAttribute('data-message-author-role', 'assistant'); oldResp.innerHTML = '<pre><code>OLD_CODE</code></pre>'; }
+      const ed = adapter.editor(); ed.parentElement.insertBefore(oldResp, ed);
+      const tmpUser = w.fixture.addUser('Current human prompt');
+      const tmpReceipts = Array.from({ length: 8 }, (_, i) => w.fixture.addUser(`[TOOL_RESULT id="hist_${i}" status="OK"]\nok`));
+      const tmpResp = w.fixture.addAssistant({ id: 'active_after_receipts', tool: 'list_files', args: {} });
+      const activeTexts = adapter.blocks({ activeOnly: true }).map(b => b.text);
+      assert(!activeTexts.includes('OLD_CODE'), 'activeOnly included historical response');
+      assert(activeTexts.some(t => t.includes('active_after_receipts')), 'activeOnly missed active response after >6 receipts');
+      oldResp.remove(); tmpResp.remove(); tmpUser.remove(); tmpReceipts.forEach(n => n.remove());
+    });
+    await check(`${provider}: write_file preview failure guides expectedHash missing instead of oldText`, async () => {
+      w.fixture.setPreviewError('File belum ada di disk; untuk membuat file baru lewat write_file, isi "expectedHash": "missing".');
+      try {
+        const item = (await w.fixture.view.queue.add({ id: 'wf_missing_hash', tool: 'write_file', args: { filePath: 'new.ts', content: 'x' } }, w.fixture.state())).item;
+        const ok = await w.fixture.actions.prepare(item);
+        assert(!ok && item.formatted.includes('"expectedHash": "missing"') && !item.formatted.includes('oldText unik'), `misleading write_file error: ${item.formatted}`);
+        assert(w.fixture.shadow.textContent.includes('Petunjuk:') && w.fixture.shadow.textContent.includes('"missing"'), 'missing UI error hint for write_file');
+        w.fixture.actions.skip(item);
+      } finally { w.fixture.setPreviewError(null); }
+    });
+    await check(`${provider}: diagnostics callback includes non-negative scanMs timing`, () => {
+      const diag = typeof w.fixture.view.diagnostics === 'function' ? w.fixture.view.diagnostics() : w.fixture.view.diagnostics;
+      assert(Number.isFinite(diag?.scanMs) && diag.scanMs >= 0, 'missing scanMs in diagnostics');
+    });
+    await check(`${provider}: outputs above 2500 chars paginate inline cleanly without fake attachment text; explicit attach works`, async () => {
+      w.fixture.setPolicy(w.ZT.modePolicy('manual')); await new Promise(resolve => setTimeout(resolve, 60));
+      const largeOutput = ['[big.ts:1-120/240 SHA256:' + 'a'.repeat(64) + ']', ...Array.from({ length: 120 }, (_, i) => `export const item${i + 1} = "line-${'x'.repeat(30)}";`)].join('\n');
+      const item = (await w.fixture.view.queue.add({ id: 'large_inline_1', tool: 'read_file', args: { filePath: 'big.ts' } }, w.fixture.state())).item;
+      item.result = { ok: true, output: largeOutput, progressCursor: { epoch: 'e1', revision: 9 } };
+      item.formatted = w.ZT.formatResult(item.call, item.result);
+      item.state = 'READY'; w.fixture.actions.refresh();
+      assert(w.fixture.shadow.textContent.includes('Lampirkan file'), 'missing Lampirkan file option in Lainnya');
+
+      const ed = adapter.editor();
+      const okInline = await w.fixture.actions.insert(item);
+      const inlineDraft = ed.value || w.ZT.adapters[provider]().userText(ed);
+      assert(okInline && inlineDraft.length <= 2500 && inlineDraft.includes('OUTPUT DIPOTONG inline') && inlineDraft.includes('startLine='), 'inline insert did not apply line-aware pagination');
+      assert(!inlineDraft.includes('Baca isi file lampiran'), 'inline insert emitted unuploaded attachment claim');
+      assert(inlineDraft.includes('[Workspace cursor:'), 'inline insert dropped cursor');
+      await adapter.send(item.draft); await new Promise(resolve => setTimeout(resolve, 650));
+      assert(!w.fixture.view.queue.items.has('large_inline_1') && w.fixture.view.logs[0]?.formatted.length > 3000, 'sent inline log lost full output');
+
+      // Explicit attach action uses compatible <input type="file"> or downloads .txt fallback cleanly.
+      const item2 = (await w.fixture.view.queue.add({ id: 'large_attach_explicit', tool: 'read_file', args: { filePath: 'huge.ts' } }, w.fixture.state())).item;
+      item2.result = { ok: true, output: largeOutput };
+      item2.formatted = w.ZT.formatResult(item2.call, item2.result);
+      item2.state = 'READY';
+      const imgOnly = doc.createElement('input'); imgOnly.type = 'file'; imgOnly.accept = 'image/*';
+      const txtInput = doc.createElement('input'); txtInput.type = 'file'; txtInput.accept = '.txt,text/plain';
+      let txtChanges = 0, imgChanges = 0;
+      imgOnly.addEventListener('change', () => imgChanges++);
+      txtInput.addEventListener('change', () => txtChanges++);
+      ed.parentElement.append(imgOnly, txtInput);
+      try {
+        await w.fixture.actions.attach(item2);
+        assert(imgChanges === 0 && txtChanges === 1 && txtInput.files[0]?.name === 'read_file_large_attach_explicit.txt', 'explicit attach skipped compatible file input');
+        const attachDraft = ed.value || w.ZT.adapters[provider]().userText(ed);
+        assert(attachDraft.length <= 2500 && attachDraft.includes('read_file_large_attach_explicit.txt'), 'attachment draft not compact');
+        const sendAtt = await adapter.send(item2.draft);
+        const attachDeadline = Date.now() + 2500;
+        while (Date.now() < attachDeadline && w.fixture.view.queue.items.has('large_attach_explicit')) await new Promise(resolve => setTimeout(resolve, 50));
+        assert(!w.fixture.view.queue.items.has('large_attach_explicit'), `explicit attached item stuck pending: send=${JSON.stringify(sendAtt)} state=${item2.state} hasDeliv=${Boolean(item2.deliveryText)} snap=${JSON.stringify(item2.deliverySnapshot)} lastU=${JSON.stringify((adapter.userText(adapter.userNodes().at(-1)) || '').slice(0, 60))}`);
+      } finally {
+        imgOnly.remove(); txtInput.remove();
+        if (ed.tagName === 'TEXTAREA') ed.value = ''; else ed.textContent = '';
+      }
+
+      let droppedFile = '';
+      const onOver = event => event.preventDefault();
+      const onDrop = event => { event.preventDefault(); droppedFile = event.dataTransfer?.files?.[0]?.name || ''; };
+      ed.addEventListener('dragover', onOver, { once: true });
+      ed.addEventListener('drop', onDrop, { once: true });
+      const dropRes = await adapter.attachFile('drop_check.txt', largeOutput);
+      assert(dropRes.ok && dropRes.method === 'drop' && droppedFile === 'drop_check.txt', 'drop attachment fallback failed');
+
+      const noUploadRes = await adapter.attachFile('no_upload.txt', largeOutput);
+      assert(!noUploadRes.ok && noUploadRes.unsupportedAttachment === true && noUploadRes.retryable === false, 'missing unsupportedAttachment signal');
+    });
+    await check(`${provider}: same-response read batch runs together and sends one combined TOOL_RESULT; superseded turn flushes`, async () => {
+      w.fixture.actions.clear('pending');
+      w.fixture.setPolicy({ autoRead: true, autoInsert: true, autoSend: true, maxSteps: 0 });
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const beforeExec = w.fixture.executions, beforeSend = w.fixture.sends;
+      w.fixture.addUser('inspect three files in one response');
+      const multiNode = w.fixture.addAssistant({ id: 'batch_same_1', tool: 'read_file', args: { filePath: 'a.ts' } });
+      for (const id of ['batch_same_2', 'batch_same_3']) {
+        const pre = doc.createElement('pre'), code = doc.createElement('code');
+        code.textContent = JSON.stringify({ __agent_bridge__: 'v1', id, tool: 'read_file', args: { filePath: `${id}.ts` } });
+        pre.append(code); multiNode.append(pre);
+      }
+      const deadline = Date.now() + 6000;
+      while (Date.now() < deadline && !['batch_same_1', 'batch_same_2', 'batch_same_3'].every(id => w.fixture.view.logs.some(l => l.call.id === id && l.status === 'SENT'))) {
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert(w.fixture.executions === beforeExec + 3, `expected 3 batch executions, got ${w.fixture.executions - beforeExec}`);
+      assert(w.fixture.sends === beforeSend + 1, `expected 1 combined send, got ${w.fixture.sends - beforeSend}`);
+      assert(['batch_same_1', 'batch_same_2', 'batch_same_3'].every(id => w.fixture.view.logs.some(l => l.call.id === id && l.status === 'SENT')), 'missing SENT log entries for batch');
+
+      // Leftover PENDING items from an older response are flushed STALE once a newer turn settles.
+      w.fixture.setPolicy(w.ZT.modePolicy('manual')); await new Promise(resolve => setTimeout(resolve, 60));
+      const oldNode = w.fixture.addAssistant({ id: 'stale_old_turn', tool: 'read_file', args: { filePath: 'old.ts' } });
+      const admitDeadline = Date.now() + 3000;
+      while (Date.now() < admitDeadline && w.fixture.view.queue.items.get('stale_old_turn')?.state !== 'PENDING') await new Promise(resolve => setTimeout(resolve, 50));
+      assert(w.fixture.view.queue.items.get('stale_old_turn')?.state === 'PENDING', 'old turn item not admitted');
+      w.fixture.addUser('[TOOL_RESULT id="other_res" status="OK"]\ndone');
+      const newerNode = w.fixture.addAssistant({ id: 'fresh_next_turn', tool: 'list_files', args: {} });
+      const flushDeadline = Date.now() + 3500;
+      while (Date.now() < flushDeadline && (w.fixture.view.queue.items.has('stale_old_turn') || !w.fixture.view.queue.items.has('fresh_next_turn'))) await new Promise(resolve => setTimeout(resolve, 50));
+      assert(!w.fixture.view.queue.items.has('stale_old_turn') && w.fixture.view.logs.some(l => l.call.id === 'stale_old_turn' && l.status === 'STALE'), 'superseded turn item not flushed STALE');
+      assert(w.fixture.view.queue.items.has('fresh_next_turn') && oldNode !== newerNode, 'fresh next turn request missing');
+      w.fixture.actions.skip(w.fixture.view.queue.items.get('fresh_next_turn'));
+    });
   }
   document.title = `${failed ? 'FAIL' : 'PASS'}: ${passed} browser checks`;
   output.className = failed ? 'fail' : 'pass';

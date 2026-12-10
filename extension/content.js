@@ -14,7 +14,49 @@
   const context = () => Object.fromEntries(['bindingId', 'workspaceId', 'serverId', 'provider', 'conversationId', 'path'].map(key => [key, state[key]]));
   const identity = (s) => JSON.stringify([s.bindingId, s.workspaceId, s.serverId, s.provider, s.conversationId, s.path]);
   const valid = (item) => !switching && state.bound && path === location.pathname && queue.current(item) && identity(item.context) === identity(state);
-  const render = () => widget.render({ adapter, state, queue, logs, auto, diagnostics: adapter.diagnostics(), notes });
+  let lastAttentionLevel = '', attentionTitleMarked = false, lastScanMs = 0, chimeEnabled = false, sharedAudioCtx = null;
+  chrome.storage?.local?.get?.('ztPopupAppearance').then(data => { chimeEnabled = Boolean(data?.ztPopupAppearance?.chime); }).catch(() => {});
+  chrome.storage?.onChanged?.addListener?.((changes, area) => {
+    if (area === 'local' && changes.ztPopupAppearance) chimeEnabled = Boolean(changes.ztPopupAppearance.newValue?.chime);
+  });
+  function playAttentionChime() {
+    try {
+      const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') sharedAudioCtx = new AudioCtx();
+      if (sharedAudioCtx.state === 'suspended') sharedAudioCtx.resume().catch(() => {});
+      const ctx = sharedAudioCtx, osc = ctx.createOscillator(), gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.05, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(); osc.stop(ctx.currentTime + 0.26);
+    } catch { /* Audio autoplay or context may be blocked until user gesture. */ }
+  }
+  function attentionState() {
+    if (!state.bound) return '';
+    const p = state.autoPolicy || ZT.defaultPolicy(), autoOn = Boolean(p.autoRead || p.autoEdit || p.autoTasks || p.autoInsert);
+    const items = [...queue.items.values()];
+    if ((autoOn && auto.paused && auto.pauseKind !== 'manual') || items.some(item => item.state === 'ERROR' || (item.result && !item.result.ok))) return 'error';
+    if (autoOn && !auto.paused && items.some(item => (item.state === 'PENDING' && !ZT.autoEligible(item.call, p, state)) || item.pendingDraft)) return 'warn';
+    return '';
+  }
+  function updateAttention() {
+    const level = attentionState();
+    if (level !== lastAttentionLevel) {
+      lastAttentionLevel = level;
+      try { chrome.runtime.sendMessage({ type: 'SET_TAB_ATTENTION', level }).catch?.(() => {}); } catch { /* Optional in non-extension contexts. */ }
+      if (level && document.hidden && chimeEnabled) playAttentionChime();
+    }
+    if (document.hidden && level) {
+      if (!document.title.startsWith('[!] ')) { document.title = `[!] ${document.title}`; attentionTitleMarked = true; }
+    } else if (attentionTitleMarked && document.title.startsWith('[!] ')) {
+      document.title = document.title.slice(4); attentionTitleMarked = false;
+    } else if (!document.hidden) attentionTitleMarked = false;
+  }
+  const render = () => { updateAttention(); widget.render({ adapter, state, queue, logs, auto, diagnostics: () => ({ ...adapter.diagnostics(), scanMs: lastScanMs }), notes }); };
   function notice(text, options) { widget.notice(text, options); }
   async function persist({ clearLogs = false, saveNotes = false } = {}) {
     if (!state.bound || switching) return;
@@ -31,10 +73,15 @@
   }
   function addLog(item, status) {
     let args = Object.fromEntries(Object.entries(item.call.args).map(([key, value]) => [key, typeof value === 'string' && value.length > 3000 ? `${value.slice(0, 3000)}\n[riwayat argumen dipotong]` : value]));
-    if (JSON.stringify(args).length > 6000) args = { summary: `${JSON.stringify(args).slice(0, 5500)} [riwayat argumen dipotong]` };
-    logs.unshift({ call: { ...item.call, args }, formatted: item.formatted || '', status, isAuto: Boolean(item.isAuto), time: new Date().toLocaleTimeString('id-ID'), error: item.error || '' });
+    const argsJson = JSON.stringify(args);
+    if (argsJson.length > 6000) args = { summary: `${argsJson.slice(0, 5500)} [riwayat argumen dipotong]` };
+    logs.unshift({ call: { ...item.call, args }, formatted: item.formatted || '', status, isAuto: Boolean(item.isAuto), time: new Date().toLocaleTimeString('id-ID'), error: item.error || '',
+      ...(item.result?.undoId ? { undoId: item.result.undoId } : {}), ...(item.undone ? { undone: true } : {}) });
     logs.length = Math.min(logs.length, 40);
-    while (JSON.stringify(logs).length > 700000 && logs.length > 1) logs.pop();
+    const estSize = log => (log.formatted?.length || 0) + (log.error?.length || 0) + 1200;
+    let totalEst = logs.reduce((sum, log) => sum + estSize(log), 0);
+    while (totalEst > 650000 && logs.length > 1) totalEst -= estSize(logs.pop());
+    while (logs.length > 1 && JSON.stringify(logs).length > 700000) logs.pop();
     persist();
   }
   async function sync() {
@@ -63,8 +110,9 @@
         );
         pendingPromotion = false; newChatActive = false; newChatUsers = [];
         clearTimeout(recoveryTimer); deliveryWait = null;
+        const activeBlocks = initialized && promotedNewChat ? new Set(adapter.blocks({ activeOnly: true }).map(entry => entry.block)) : null;
         suppressed = initialized
-          ? new WeakSet(adapter.blocks().filter(entry => !promotedNewChat || !adapter.requestIsActive(entry.response)).map(entry => entry.block))
+          ? new WeakSet(adapter.blocks().filter(entry => !activeBlocks?.has(entry.block)).map(entry => entry.block))
           : new WeakSet();
         initialized = true;
         switching = true; checkedProgressCursor = null; dismissedProgress = null; progressCursor = null; reported = new WeakMap(); lastProgressCheck = 0; formatAttempts = 0; queue.reset(); logs = []; notes = ''; auto.reset(); armed = false;
@@ -92,19 +140,31 @@
     baseline = new WeakMap(adapter.responseNodes().map(node => [node, node.textContent])); oldUsers = new Map(adapter.userNodes().map(node => [node, adapter.userText(node)])); armed = true; auto.steps = 0; formatAttempts = 0;
     ZT.message({ type: 'RESET_AUTO_STEPS', context: context() });
   }
+  function flushStalePending() {
+    for (const pending of [...queue.items.values()]) {
+      if (pending.state === 'PENDING' && pending.source?.isConnected
+        && (!adapter.requestIsActive(pending.source) || adapter.isSupersededTurn?.(pending.source))) {
+        queue.finish(pending); addLog(pending, 'STALE');
+      }
+    }
+  }
   function reconcileSent() {
+    if (!queue.items.size) return;
     const receipts = adapter.userNodes().map(node => { const text = adapter.userText(node); return { node, text, receipt: ZT.deliveryReceipt(text) }; }).filter(x => x.receipt || x.text.startsWith('[BRIDGE_ERROR ') || x.text.startsWith('[WORKSPACE_SYNC '));
     for (const item of [...queue.items.values()]) {
       if (item.inserting || ['RUNNING', 'PREVIEWING'].includes(item.state)) continue;
-      const submitted = (item.formatted && item.deliverySnapshot && adapter.findDelivery(item.formatted, item.deliverySnapshot)) || receipts.find(({ node, text, receipt }) => ((receipt?.id === item.call.id && (!receipt.tool || receipt.tool === item.call.tool) && (!item.formatted || ZT.matchesDelivery(text, item.formatted)))
-        || (item.formatted && text.includes(item.formatted.trim())))
-        && ((item.source?.isConnected && (item.source.compareDocumentPosition(node) & 4)) || (item.syncProgress && !item.priorUsers.has(node))));
+      const deliveryText = item.deliveryText || item.formatted;
+      const submitted = (deliveryText && item.deliverySnapshot && adapter.findDelivery(deliveryText, item.deliverySnapshot))
+        || receipts.find(({ node, text, receipt }) => ((receipt?.id === item.call.id && (!receipt.tool || receipt.tool === item.call.tool) && (!deliveryText || ZT.matchesDelivery(text, deliveryText)))
+          || (Array.isArray(item.deliveryGroup) && receipt && deliveryText && ZT.matchesDelivery(text, deliveryText))
+          || (deliveryText && text.includes(deliveryText.trim())))
+          && ((item.source?.isConnected && (item.source.compareDocumentPosition(node) & 4)) || (item.syncProgress && !item.priorUsers.has(node))));
       if (!submitted) continue;
       // A submitted result is a receipt, never a reason to execute the call again.
       item.formatted ||= adapter.userText(submitted.node);
       queue.finish(item); acknowledgeProgress(item.progressCursor || item.result?.progressCursor, false); addLog(item, 'SENT');
       if (auto.waiting?.kind === 'receipt') auto.waiting = null;
-      notice('Terkirim · hasil dipindahkan ke riwayat.', { transient: true });
+      notice(Array.isArray(item.deliveryGroup) && item.deliveryGroup.length > 1 ? `Terkirim · ${item.deliveryGroup.length} hasil dipindahkan ke riwayat.` : 'Terkirim · hasil dipindahkan ke riwayat.', { transient: true });
       if (item.stopReason) { auto.pause(item.stopReason, 'repeated'); notice(item.stopReason); item.stopReason = ''; }
       else if (auto.pauseKind === 'delivery') { auto.resume(); notice(''); }
     }
@@ -112,13 +172,16 @@
   async function scan() {
     if (scanning || switching || !state.bound || path !== location.pathname) return;
     scanning = true;
+    const scanStart = performance.now();
     try {
       reconcileSent();
+      flushStalePending();
       let waitForStable = false;
       const generating = adapter.isGenerating();
-      for (const entry of adapter.blocks()) {
+      for (const entry of adapter.blocks({ activeOnly: true })) {
         const { block, text, response } = entry;
-        if (suppressed.has(block) || !adapter.requestIsActive(response)) continue;
+        if (suppressed.has(block)) continue;
+        if (adapter.isSupersededTurn?.(response)) continue;
         if (!text.includes('"__agent_bridge__"')) continue;
         let observation = observations.get(block);
         if (!observation || observation.text !== text) {
@@ -160,10 +223,13 @@
         }
       }
       if (await publishSummary(generating)) waitForStable = true;
+      if (state.conversationId?.includes('#')) { const users = adapter.userNodes(); if (users.length) newChatUsers = users; }
       if (waitForStable) { clearTimeout(scanTimer); scanTimer = setTimeout(scan, 1300); }
+      lastScanMs = Math.round((performance.now() - scanStart) * 10) / 10;
+      scanning = false;
       reconcileSent(); render(); processAuto();
     } catch (err) { auto.pause(`Pemindai dijeda: ${err.message}`); notice(auto.reason); }
-    finally { scanning = false; }
+    finally { lastScanMs = Math.round((performance.now() - scanStart) * 10) / 10; scanning = false; }
   }
   async function fresh(item) {
     if (!valid(item)) throw new Error('Konteks berubah. Permintaan lama dibatalkan.');
@@ -186,7 +252,10 @@
       item.state = 'PENDING'; return true;
     } catch (err) {
       if (valid(item)) {
-        item.state = 'ERROR'; item.error = err.message; item.result = { ok: false, error: `Preview gagal; file belum diubah. ${err.message} Baca ulang file dan buat call baru dengan oldText unik serta expectedHash terbaru.` };
+        const advice = item.call.tool === 'write_file'
+          ? 'Untuk file baru gunakan "expectedHash": "missing"; untuk file yang sudah ada, baca ulang dulu lalu pakai expectedHash terbarunya.'
+          : 'Baca ulang file dan buat call baru dengan oldText unik serta expectedHash terbaru.';
+        item.state = 'ERROR'; item.error = err.message; item.result = { ok: false, error: `Preview gagal; file belum diubah. ${err.message} ${advice}` };
         item.formatted = ZT.formatResult(item.call, item.result);
         if (isAuto) { auto.steps++; item.stopReason = auto.record(item.call, item.result); if (item.stopReason && !state.autoPolicy.autoInsert) { auto.pause(item.stopReason, 'repeated'); item.stopReason = ''; } }
         notice(err.message);
@@ -251,71 +320,130 @@
     if (automatic && result.retryable && !result.dispatched && valid(item) && !auto.paused) waitForDelivery(item, result);
     else { auto.pause(result.error, 'delivery'); notice(result.error); }
   }
-  async function insert(item, automatic = false) {
-    if (!valid(item) || !item.formatted || item.inserting) return false;
-    item.inserting = true;
+  const inlineLimit = () => ZT.INLINE_RESULT_LIMIT || 2500;
+  const batchLimit = () => ZT.BATCH_RESULT_LIMIT || 5000;
+  const isReadBatchTool = call => ZT.readTools.has(call?.tool) || (call?.tool === 'run_command' && ZT.commandKind(call) === 'read');
+  const formatInlineEntry = (entry, limit) => {
+    const raw = entry.formatted || '';
+    if (entry.syncProgress || raw.length <= limit) return raw;
+    return ZT.formatInlineClipped(entry.call, entry.result, raw, limit);
+  };
+  async function insertBatch(rawItems, automatic = false) {
+    const items = rawItems.filter(item => valid(item) && item.formatted && !item.inserting);
+    if (!items.length) return false;
+    const primary = items[0];
+    if (items.length === 1 && primary.syncProgress && primary.formatted.length > 16000) {
+      auto.pause('Output terlalu besar. Gunakan Copy atau .txt.', 'delivery'); notice(auto.reason); return false;
+    }
+    const perLimit = items.length === 1 ? inlineLimit() : Math.max(420, Math.floor(batchLimit() / items.length) - 20);
+    const deliveryText = items.length === 1
+      ? formatInlineEntry(primary, perLimit)
+      : items.map(entry => formatInlineEntry(entry, perLimit)).join('\n\n');
+    const clippedCount = items.filter(entry => !entry.syncProgress && entry.formatted.length > perLimit).length;
+    for (const entry of items) {
+      entry.inserting = true;
+      entry.deliveryText = deliveryText;
+      entry.deliveryGroup = items.length > 1 ? items : null;
+    }
     try {
-      const latest = await fresh(item);
+      const latest = await fresh(primary);
       if (automatic && (auto.paused || !latest.autoPolicy.autoInsert)) return false;
-      if (item.formatted.length > 16000) { auto.pause('Output terlalu besar. Gunakan Copy atau .txt.', 'delivery'); notice(auto.reason); return false; }
-      item.deliverySnapshot ||= adapter.captureDelivery(item.formatted);
-      item.deliveryPhase = 'Memastikan hasil masuk…'; render();
-      const result = item.state === 'IN_DRAFT'
-        ? { ok: true, draft: item.draft }
-        : await adapter.insert(item.formatted, { requireEmpty: automatic, resumeDraft: item.pendingDraft, cancelled: () => !valid(item) || (automatic && (auto.paused || !state.autoPolicy.autoInsert)) });
-      if (!valid(item)) return false;
-      if (!result.ok) { deliveryFailure(item, result, automatic); return false; }
+      const snapshot = primary.deliverySnapshot || adapter.captureDelivery(deliveryText);
+      for (const entry of items) {
+        entry.deliverySnapshot ||= snapshot;
+        entry.deliveryPhase = 'Memastikan hasil masuk…';
+      }
+      render();
+      const allInDraft = items.every(entry => entry.state === 'IN_DRAFT');
+      const result = allInDraft
+        ? { ok: true, draft: primary.draft }
+        : await adapter.insert(deliveryText, { requireEmpty: automatic, resumeDraft: primary.pendingDraft, cancelled: () => !items.every(valid) || (automatic && (auto.paused || !state.autoPolicy.autoInsert)) });
+      if (!items.every(valid)) return false;
+      if (!result.ok) {
+        for (const extra of items.slice(1)) {
+          if (result.needsInsert) { extra.state = extra.result?.ok ? 'READY' : 'ERROR'; extra.draft = null; }
+          if (result.expectedDraft) extra.pendingDraft = result.expectedDraft;
+        }
+        deliveryFailure(primary, result, automatic);
+        return false;
+      }
       auto.waiting = null;
-      item.pendingDraft = null; item.state = 'IN_DRAFT'; item.draft = result.draft;
+      for (const entry of items) { entry.pendingDraft = null; entry.state = 'IN_DRAFT'; entry.draft = result.draft; }
       let sent = false;
-      if (automatic && latest.autoPolicy.autoSend && !item.sendDispatched) {
-        await fresh(item);
+      if (automatic && latest.autoPolicy.autoSend && !items.some(entry => entry.sendDispatched)) {
+        await fresh(primary);
         if (state.autoPolicy.autoSend && state.autoPolicy.autoInsert && !auto.paused) {
           // Arm the next response before clicking, without resetting the step budget.
           baseline = new WeakMap(adapter.responseNodes().map(node => [node, node.textContent])); oldUsers = new Map(adapter.userNodes().map(node => [node, adapter.userText(node)])); armed = true;
-          if (item.syncProgress) for (const entry of adapter.blocks()) suppressed.add(entry.block);
-          item.deliveryPhase = 'Mengirim…'; render();
-          const response = await adapter.send(result.draft, () => !valid(item) || auto.paused || !state.autoPolicy.autoSend);
-          if (response.receiptSnapshot) item.deliverySnapshot = response.receiptSnapshot;
-          sent = response.ok; item.sendDispatched = Boolean(response.dispatched || sent);
-          if (!sent) deliveryFailure(item, response, automatic);
+          if (items.some(entry => entry.syncProgress)) for (const entry of adapter.blocks()) suppressed.add(entry.block);
+          for (const entry of items) entry.deliveryPhase = 'Mengirim…';
+          render();
+          const response = await adapter.send(result.draft, () => !items.every(valid) || auto.paused || !state.autoPolicy.autoSend);
+          for (const entry of items) {
+            if (response.receiptSnapshot) entry.deliverySnapshot = response.receiptSnapshot;
+            entry.sendDispatched = Boolean(response.dispatched || response.ok);
+          }
+          sent = response.ok;
+          if (!sent) {
+            if (response.needsInsert) for (const extra of items.slice(1)) { extra.state = extra.result?.ok ? 'READY' : 'ERROR'; extra.draft = null; }
+            deliveryFailure(primary, response, automatic);
+          }
         }
       }
-      if (!valid(item)) return false;
-      if (sent) { deliveryWait = null; auto.waiting = null; clearTimeout(recoveryTimer); queue.finish(item); acknowledgeProgress(item.progressCursor || item.result?.progressCursor, false); addLog(item, 'SENT');
-      notice('Terkirim · hasil dipindahkan ke riwayat.', { transient: true }); }
-      if (item.stopReason && (!automatic || sent || !latest.autoPolicy.autoSend)) { auto.pause(item.stopReason, 'repeated'); notice(item.stopReason); item.stopReason = ''; }
+      if (!items.every(valid)) return false;
+      if (sent) {
+        deliveryWait = null; auto.waiting = null; clearTimeout(recoveryTimer);
+        for (const entry of items) {
+          queue.finish(entry);
+          acknowledgeProgress(entry.progressCursor || entry.result?.progressCursor, false);
+          addLog(entry, 'SENT');
+        }
+        notice(items.length > 1 ? `Terkirim · ${items.length} hasil dipindahkan ke riwayat.` : 'Terkirim · hasil dipindahkan ke riwayat.', { transient: true });
+      }
+      const stopReason = items.map(entry => entry.stopReason).find(Boolean) || '';
+      if (stopReason && (!automatic || sent || !latest.autoPolicy.autoSend)) {
+        auto.pause(stopReason, 'repeated'); notice(stopReason);
+        for (const entry of items) entry.stopReason = '';
+      }
       render();
-      if (!automatic && auto.pauseKind !== 'repeated') notice('Output masuk ke draft. Tekan Kirim untuk melanjutkan.', { transient: true });
+      if (!automatic && auto.pauseKind !== 'repeated') {
+        notice(clippedCount
+          ? `Output dipotong inline ke batas ${inlineLimit()} karakter dan masuk draft. Gunakan Lampirkan file atau .txt di Lainnya jika butuh utuh.`
+          : items.length > 1
+            ? `${items.length} hasil digabung ke draft. Tekan Kirim untuk melanjutkan.`
+            : 'Output masuk ke draft. Tekan Kirim untuk melanjutkan.', { transient: !clippedCount });
+      }
       return true;
     } catch (err) { auto.pause(err.message, 'delivery'); notice(err.message); return false; }
-    finally { item.inserting = false; item.deliveryPhase = null; reconcileSent(); render(); }
+    finally {
+      for (const entry of items) { entry.inserting = false; entry.deliveryPhase = null; }
+      reconcileSent(); render();
+    }
   }
+  const insert = (item, automatic = false) => insertBatch([item], automatic);
   async function processAuto() {
     const policy = state.autoPolicy || ZT.defaultPolicy();
     if (auto.waiting?.nextAt > Date.now()) return;
-    if (switching || !state.bound || busyItem || auto.busy || auto.paused || adapter.isGenerating()) return;
+    if (switching || !state.bound || scanning || busyItem || auto.busy || auto.paused || adapter.isGenerating()) return;
     // Never advance another operation while a dispatched result or execution remains uncertain.
     if ([...queue.items.values()].some(item => item.uncertain || item.sendDispatched)) return;
-    // Deliver completed work first, even at the execution limit or after manual approval.
-    const delivery = [...queue.items.values()].find(x => x.result && ['READY', 'ERROR', 'IN_DRAFT'].includes(x.state) && !x.sendDispatched
+    // Deliver completed work first, grouping ready results from the same assistant response.
+    const deliverables = [...queue.items.values()].filter(x => x.result && ['READY', 'ERROR', 'IN_DRAFT'].includes(x.state) && !x.sendDispatched
       && (!x.formatError || (policy.autoSend && (x.formatFeedbackCounted || formatAttempts < 2))) && policy.autoInsert && (x.state !== 'IN_DRAFT' || policy.autoSend));
-    if (delivery) {
+    if (deliverables.length) {
+      const first = deliverables[0];
+      const deliveryGroup = (first.state === 'IN_DRAFT' || first.formatError || first.syncProgress || !first.source)
+        ? [first]
+        : deliverables.filter(x => x.source === first.source && !x.formatError && !x.syncProgress && x.state !== 'IN_DRAFT').slice(0, 10);
       auto.busy = true;
       try {
-        if (delivery.formatError && !delivery.formatFeedbackCounted) { delivery.formatFeedbackCounted = true; formatAttempts++; }
-        await insert(delivery, true);
+        if (first.formatError && !first.formatFeedbackCounted) { first.formatFeedbackCounted = true; formatAttempts++; }
+        await insertBatch(deliveryGroup, true);
       } finally { auto.busy = false; render(); }
       if (!auto.paused) setTimeout(processAuto, 300);
       return;
     }
-    // Admission identifies current task requests. Execution follows the live
-    // permissions only; there is no second, frozen permission on each item.
-    for (const pending of [...queue.items.values()]) {
-      if (pending.state === 'PENDING' && pending.source?.isConnected && !adapter.requestIsActive(pending.source)) {
-        queue.finish(pending); addLog(pending, 'STALE');
-      }
-    }
+    flushStalePending();
     const item = [...queue.items.values()].find(x => x.state === 'PENDING' && ZT.autoEligible(x.call, policy, state));
     if (!item) return;
     if (!(await ensureProgress(null, true))) return;
@@ -326,9 +454,31 @@
         if (item.formatted && state.autoPolicy.autoInsert) await insert(item, true);
         return;
       }
-      // Auto-Edit is an explicit opt-in; it uses the same preview/hash check as a manual approval.
-      if (!(await run(item, true))) return;
-      if (state.autoPolicy.autoInsert && !auto.paused) await insert(item, true);
+      if (!isReadBatchTool(item.call)) {
+        // Edit tools and mutating commands run singly.
+        if (!(await run(item, true))) return;
+        if (state.autoPolicy.autoInsert && !auto.paused) await insert(item, true);
+        return;
+      }
+      // Execute all eligible non-mutating calls from the same assistant response together
+      // so the AI receives one combined [TOOL_RESULT] reply instead of looping per item.
+      const batch = item.source
+        ? [...queue.items.values()].filter(x => x.source === item.source && x.state === 'PENDING' && isReadBatchTool(x.call) && ZT.autoEligible(x.call, policy, state)).slice(0, 10)
+        : [item];
+      const completed = [];
+      for (const entry of batch) {
+        if (!valid(entry) || auto.paused || switching || adapter.isGenerating()) break;
+        if (completed.length && policy.maxSteps > 0 && auto.steps >= policy.maxSteps) {
+          auto.pause('Batas langkah tercapai. Tekan Lanjutkan.', 'limit');
+          break;
+        }
+        const ok = await run(entry, true);
+        if (entry.result && ['READY', 'ERROR'].includes(entry.state)) completed.push(entry);
+        if (!ok && (auto.paused || switching || [...queue.items.values()].some(q => q.syncProgress || q.uncertain))) break;
+      }
+      if (completed.length && state.autoPolicy.autoInsert && !auto.paused) {
+        await insertBatch(completed, true);
+      }
     } finally {
       auto.busy = false; render();
       if (!auto.paused) setTimeout(processAuto, 300);
@@ -392,7 +542,7 @@
     if (generating || !state.progress || !state.autoPolicy.autoEdit || !armed || !progressCursor || busyItem || auto.busy || auto.paused) return false;
     const response = adapter.responseNodes().at(-1), user = adapter.userNodes().at(-1);
     if (!response || baseline.get(response) === response.textContent || !adapter.afterNewUser(response, oldUsers) || /^\[WORKSPACE_SYNC\b/.test(user ? adapter.userText(user) : '')) return false;
-    if (adapter.blocks().some(entry => entry.response === response && entry.text.includes('"__agent_bridge__"'))) return false;
+    if ([...response.querySelectorAll('pre code, code')].some(code => code.textContent?.includes('"__agent_bridge__"'))) return false;
     const summary = adapter.summary(response); if (!summary) return false;
     let observation = reported.get(response);
     if (!observation || observation.text !== summary) { observation = { text: summary, since: Date.now(), attempts: 0 }; reported.set(response, observation); }
@@ -418,13 +568,28 @@
     refresh: render,
     focusChat: () => { const editor = adapter.editor(); if (editor) { editor.focus(); editor.scrollIntoView({ block: 'nearest', behavior: 'instant' }); } else notice('Editor chat belum ditemukan. Buka draft pada halaman provider.'); },
     prompt: async () => { await navigator.clipboard.writeText(await bridgePrompt()); notice('Prompt disalin. Paste bersama tugasmu.', { transient: true }); },
-    handoff: async () => {
+    handoff: async (mode = 'handoff') => {
       const expected = identity(state), prompt = await bridgePrompt();
-      const progress = state.progress ? await ZT.message({ type: 'GET_PROGRESS', context: context() }) : null;
+      const [progress, ctx] = await Promise.all([
+        state.progress ? ZT.message({ type: 'GET_PROGRESS', context: context() }) : null,
+        state.bound ? ZT.message({ type: 'GET_HANDOFF_CONTEXT', context: context() }, 2500) : null,
+      ]);
       if (expected !== identity(state) || switching || path !== location.pathname) return notice('Workspace berubah. Salin Handoff lagi.');
       if (state.progress && !progress?.ok) return notice('Progres terbaru belum dapat dibaca. Coba Handoff saat koneksi pulih.');
-      await navigator.clipboard.writeText(ZT.handoff({ prompt, progress, provider: adapter.name, workspace: state.workspace, notes, logs, turns: adapter.turns() }));
-      notice('Handoff terbaru disalin. Paste di tab tujuan dengan workspace yang sama.', { transient: true });
+      const touched = new Set();
+      for (const l of logs) {
+        if (ZT.editTools.has(l.call?.tool) && l.call.args?.filePath) touched.add(l.call.args.filePath);
+        if (l.call?.tool === 'run_command' && l.call.args?.command === 'git' && ['add', 'rm'].includes(l.call.args.args?.[0])) {
+          for (const arg of l.call.args.args.slice(1)) if (arg && !arg.startsWith('-')) touched.add(arg);
+        }
+      }
+      for (const ev of progress?.events || []) {
+        if (ev.author?.provider === state.provider && ev.author?.conversationId === state.conversationId && ev.target && !ev.target.includes(' ')) touched.add(ev.target);
+      }
+      const handsOffFiles = (ctx?.dirtyFiles || []).filter(file => !touched.has(file));
+      const label = (ZT.HANDOFF_MODES?.[mode] || ZT.HANDOFF_MODES?.handoff)?.label || 'Handoff';
+      await navigator.clipboard.writeText(ZT.handoff({ prompt, progress, mode, handsOffFiles, provider: adapter.name, workspace: state.workspace, notes, logs, turns: adapter.turns() }));
+      notice(`Handoff (${label}) disalin. Paste di tab tujuan dengan workspace yang sama.`, { transient: true });
     },
     notes: async value => { notes = value; const res = await persist({ saveNotes: true }); if (res?.ok) notice('Catatan disimpan.', { transient: true }); else if (!state.bound) notice('Bind workspace sebelum menyimpan catatan.'); },
     pause: async () => {
@@ -444,10 +609,47 @@
       const expected = identity(state);
       const latest = await ZT.message({ type: 'GET_TAB_STATE' });
       if (!latest.ok || identity(latest.state) !== expected || path !== location.pathname) return notice('Konteks berubah. Buka log pada workspace yang sesuai.');
-      if (!entry.formatted || entry.formatted.length > 16000) return notice('Gunakan Copy atau .txt untuk output besar.');
-      const res = await adapter.insert(entry.formatted, { cancelled: () => identity(state) !== expected || path !== location.pathname }); notice(res.ok ? 'Output log masuk ke draft.' : res.error, { transient: res.ok });
+      if (!entry.formatted) return notice('Output log kosong.');
+      const text = entry.formatted.length > inlineLimit()
+        ? ZT.formatInlineClipped(entry.call, { ok: entry.status !== 'ERROR' && !entry.error }, entry.formatted, inlineLimit())
+        : entry.formatted;
+      const res = await adapter.insert(text, { cancelled: () => identity(state) !== expected || path !== location.pathname });
+      notice(res.ok ? (entry.formatted.length > inlineLimit() ? `Output log dipotong inline ke ${inlineLimit()} karakter dan masuk draft.` : 'Output log masuk ke draft.') : res.error, { transient: res.ok });
     },
-    download: item => downloadText(`${item.call.tool}_${item.call.id}.txt`, item.formatted || ''),
+    attach: async entry => {
+      const expected = identity(state);
+      const latest = await ZT.message({ type: 'GET_TAB_STATE' });
+      if (!latest.ok || identity(latest.state) !== expected || path !== location.pathname) return notice('Konteks berubah. Buka pada workspace yang sesuai.');
+      if (!entry?.formatted) return notice('Output kosong.');
+      const activeItem = valid(entry);
+      if (activeItem && entry.inserting) return;
+      if (activeItem) entry.inserting = true;
+      try {
+        const fileName = ZT.resultFileName(entry.call);
+        const resultMeta = entry.result || { ok: entry.status !== 'ERROR' && !entry.error };
+        const draftText = ZT.formatAttachmentDraft(entry.call, resultMeta, entry.formatted, fileName);
+        const attached = await adapter.attachFile(fileName, entry.formatted, { cancelled: () => identity(state) !== expected || path !== location.pathname });
+        let downloadedFallback = false;
+        if (!attached.ok) {
+          if (!attached.unsupportedAttachment) return notice(attached.error || 'Gagal melampirkan file.');
+          downloadText(fileName, entry.formatted);
+          downloadedFallback = true;
+        }
+        const res = await adapter.insert(draftText, { cancelled: () => identity(state) !== expected || path !== location.pathname });
+        if (!res.ok) return notice(res.error);
+        if (valid(entry)) {
+          entry.deliveryText = draftText; entry.deliveryGroup = null; entry.draft = res.draft; entry.state = 'IN_DRAFT';
+          entry.deliverySnapshot ||= adapter.captureDelivery(draftText);
+        }
+        notice(downloadedFallback
+          ? `File ${fileName} diunduh dan ringkasan masuk draft. Lampirkan file ke chat lalu tekan Kirim.`
+          : `File ${fileName} dilampirkan dan ringkasan masuk draft. Tekan Kirim untuk melanjutkan.`, { transient: !downloadedFallback });
+      } finally {
+        if (valid(entry)) entry.inserting = false;
+        reconcileSent(); render();
+      }
+    },
+    download: item => downloadText(ZT.resultFileName(item.call), item.formatted || ''),
     downloadDiff: item => downloadText(`diff_${item.call.id}.txt`, item.preview.diff),
     reject: async item => {
       if (!valid(item)) return;
@@ -455,6 +657,20 @@
       await insert(item); render();
     },
     skip: item => { if (valid(item)) { if (item.syncProgress) dismissedProgress = item.progressCursor; queue.finish(item); addLog(item, 'SKIPPED'); render(); } },
+    undo: async entry => {
+      const undoId = entry.undoId || entry.result?.undoId;
+      if (!undoId || entry.undone || !state.bound || switching || path !== location.pathname) return;
+      const expected = identity(state);
+      const res = await ZT.message({ type: 'UNDO_EDIT', context: context(), undoId });
+      if (identity(state) !== expected || path !== location.pathname) return;
+      if (!res.ok) return notice(res.error || 'Rollback gagal.');
+      entry.undone = true;
+      for (const item of queue.items.values()) if (item.result?.undoId === undoId) item.undone = true;
+      for (const log of logs) if (log.undoId === undoId) log.undone = true;
+      acknowledgeProgress(res.progressCursor, false);
+      persist(); render();
+      notice(res.deleted ? `File baru ${res.filePath} dihapus.` : `Perubahan pada ${res.filePath} dikembalikan.`, { transient: true });
+    },
   });
   document.addEventListener('keydown', event => {
     if (event.isTrusted && event.key === 'Enter' && !event.shiftKey && adapter.isEditor(event.target)) arm();
@@ -466,16 +682,29 @@
     if (msg?.type === 'GET_LOOP_STATUS') respond({ paused: auto.paused, waiting: auto.waiting?.reason || '', reason: auto.reason || (auto.paused ? 'Perlu diperiksa di panel chat.' : ''), steps: auto.steps });
   });
   const observer = new MutationObserver(mutations => {
-    if (mutations.every(m => widget.host === m.target || widget.host.contains(m.target) || adapter.isEditor(m.target))) return;
+    let ed;
+    if (mutations.every(m => widget.host === m.target || widget.host.contains(m.target)
+      || ((ed ??= adapter.editor()), ed && (ed === m.target || ed.contains(m.target))))) return;
     clearTimeout(scanTimer); scanTimer = setTimeout(scan, 450);
   });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-busy', 'data-is-streaming', 'disabled', 'readonly', 'contenteditable', 'aria-disabled', 'aria-hidden', 'hidden', 'inert', 'class', 'style'] });
   pollTimer = setInterval(() => {
-    if (!switching && state.bound && path === location.pathname && [...queue.items.values()].some(item => item.sendDispatched && !item.inserting)) {
+    if (path !== location.pathname) {
+      pendingPromotion = Boolean(state.bound && state.conversationId?.includes('#') && (newChatActive || newChatUsers.some(node => node.isConnected)));
+      switching = true;
+      if (!pendingPromotion) { auto.pause('Percakapan berubah.'); notice('Percakapan berubah. Antrean lama dibatalkan.'); }
+      armed = false; newChatActive = false; newChatUsers = []; queue.reset(); path = location.pathname;
+      render(); sync();
+      return;
+    }
+    if (switching || !state.bound) return;
+    const hasDispatched = [...queue.items.values()].some(item => item.sendDispatched && !item.inserting);
+    if (document.visibilityState === 'hidden' && !busyItem && !auto.waiting && !hasDispatched) return;
+    if (hasDispatched) {
       const pending = queue.items.size; reconcileSent();
       if (queue.items.size !== pending) { auto.waiting = null; render(); processAuto(); }
     }
-    if (state.progress && state.bound && !switching && !busyItem && !auto.busy && !auto.paused && !adapter.isGenerating()
+    if (state.progress && !busyItem && !auto.busy && !auto.paused && !adapter.isGenerating()
       && document.visibilityState !== 'hidden' && Date.now() - lastProgressCheck > 10000
       && ![...queue.items.values()].some(item => item.result)) ensureProgress().then(() => processAuto());
     if (busyItem && ['RUNNING', 'PREVIEWING'].includes(busyItem.state) && busyItem.startedAt) {
@@ -483,19 +712,9 @@
       if (elapsed !== busyItem.lastElapsed) { busyItem.lastElapsed = elapsed; render(); }
     }
     if (auto.waiting && !auto.paused && (!auto.waiting.nextAt || auto.waiting.nextAt <= Date.now())) processAuto();
-    if (path === location.pathname && !switching && state.bound && state.conversationId?.includes('#')) {
-      const users = adapter.userNodes();
-      if (users.length) newChatUsers = users;
-    }
-    if (path !== location.pathname) {
-      pendingPromotion = Boolean(state.bound && state.conversationId?.includes('#') && (newChatActive || newChatUsers.some(node => node.isConnected)));
-      switching = true;
-      if (!pendingPromotion) { auto.pause('Percakapan berubah.'); notice('Percakapan berubah. Antrean lama dibatalkan.'); }
-      armed = false; newChatActive = false; newChatUsers = []; queue.reset(); path = location.pathname;
-      render(); sync();
-    }
   }, 500);
   function wakeDelivery() {
+    updateAttention();
     if (document.visibilityState === 'hidden' || switching || auto.paused || !state.bound) return;
     if (auto.waiting) auto.waiting.nextAt = 0;
     lastProgressCheck = 0;

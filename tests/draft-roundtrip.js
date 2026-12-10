@@ -97,6 +97,25 @@
         assert(w.fixture.sends === sends && !JSON.stringify(result.diagnostic).includes('PRIVATE_BODY_NEVER_LOG'), 'mismatch was sent or payload logged');
       } finally { editor.removeEventListener('paste', partial, true); doc.execCommand = exec; editor.textContent = ''; }
     });
+    if (adapter.editor().isContentEditable) {
+      await check(`${provider}: inserting into an empty <p><br></p> editor preserves exact match`, async () => {
+        const editor = adapter.editor(), payload = '[TOOL_RESULT id="pbr_empty" status="OK"]\nLine 1\nLine 2';
+        editor.innerHTML = '<p><br></p>';
+        const result = await adapter.insert(payload, { requireEmpty: true });
+        assert(result.ok && result.draft, `insert into <p><br></p> failed: ${result.error || ''}`);
+        assert(await adapter.send(result.draft), 'send after <p><br></p> insert did not trigger');
+        editor.textContent = '';
+      });
+      await check(`${provider}: appending after a trailing <p><br></p> matches native execCommand output`, async () => {
+        const editor = adapter.editor(), appendPayload = '[BRIDGE_ERROR id="b1" type="invalid_request"]\nFix JSON.';
+        editor.innerHTML = '<p>});</p><p><br></p>';
+        const result = await adapter.insert(appendPayload, { requireEmpty: false });
+        assert(result.ok && result.draft, `append after trailing <p><br></p> failed: ${result.error || ''}`);
+        assert(result.draft.includes('});') && result.draft.includes(appendPayload), 'appended draft missing original or new content');
+        assert(await adapter.send(result.draft), 'send after trailing <p><br></p> append did not trigger');
+        editor.textContent = '';
+      });
+    }
     frame.remove();
   }
   document.title = `${failed ? 'FAIL' : 'PASS'}: ${passed} native draft checks`; document.body.dataset.result = failed ? 'fail' : 'pass';

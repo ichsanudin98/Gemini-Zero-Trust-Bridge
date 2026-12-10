@@ -159,7 +159,12 @@ for (const id of ['copyId', 'copyIdInline']) $(id).addEventListener('click', asy
 });
 $('forget').addEventListener('click', () => mutate({ type: 'WIPE_SESSION', port: $('forgetSession').value }));
 $('wipeAll').addEventListener('click', () => mutate({ type: 'WIPE_SESSION', port: 'ALL' }));
+$('attentionChime').addEventListener('change', () => {
+  appearance.chime = Boolean($('attentionChime').checked);
+  chrome.storage.local.set({ ztPopupAppearance: appearance }).catch(() => {});
+});
 (async () => {
   try { appearance = (await chrome.storage.local.get('ztPopupAppearance')).ztPopupAppearance || {}; } catch { /* Appearance never blocks connection. */ }
+  $('attentionChime').checked = Boolean(appearance.chime);
   await refresh({ suggestPort: true });
 })().catch(error => feedback(error.message));

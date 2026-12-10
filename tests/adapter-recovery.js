@@ -119,22 +119,21 @@
       assert(result.ok && w.fixture.sends === before + 1, 'rendered action label blocked receipt');
     });
     await check(`${provider}: visually-hidden screen-reader label inside user query does not break receipt`, async () => {
-      const value = '[TOOL_RESULT id="sr-receipt" status="OK"]\n.ai-handoff.md\n.gitignore'; setText('');
+      const value = '[TOOL_RESULT id="sr-receipt" status="OK"]\n(tanpa output)'; setText('');
       await adapter.insert(value, { requireEmpty: true });
       const button = doc.querySelector('[aria-label="Send message"]');
       button.addEventListener('click', () => {
         const node = adapter.userNodes().at(-1); node.replaceChildren();
         const qt = doc.createElement('div'); qt.className = 'query-text';
         const sr = doc.createElement('h5'); sr.className = 'cdk-visually-hidden screen-reader-user-query-label';
-        sr.textContent = 'You said [TOOL_RESULT id="sr-receipt" status="OK"] .ai-handoff.md...';
-        const p0 = doc.createElement('p'); p0.append(doc.createElement('br'));
-        const p1 = doc.createElement('p'); p1.textContent = '[TOOL_RESULT id="sr-receipt" status="OK"]';
-        const p2 = doc.createElement('p'); p2.textContent = '.ai-handoff.md';
-        const p3 = doc.createElement('p'); p3.textContent = '.gitignore';
-        qt.append(sr, p0, p1, p2, p3); node.append(qt);
+        sr.textContent = 'You said [TOOL_RESULT id="sr-receipt" status="OK"]\n(tanpa output)';
+        const p0 = doc.createElement('p'); p0.className = 'query-text-line'; p0.setAttribute('aria-hidden', 'true'); p0.append(doc.createElement('br'));
+        const p1 = doc.createElement('p'); p1.className = 'query-text-line'; p1.setAttribute('aria-hidden', 'true'); p1.textContent = '[TOOL_RESULT id="sr-receipt" status="OK"]';
+        const p2 = doc.createElement('p'); p2.className = 'query-text-line'; p2.setAttribute('aria-hidden', 'true'); p2.textContent = '(tanpa output)';
+        qt.append(sr, p0, p1, p2); node.append(qt);
       }, { once: true });
       const before = w.fixture.sends, result = await adapter.send(value);
-      assert(result.ok && w.fixture.sends === before + 1, 'screen-reader label blocked receipt');
+      assert(result.ok && w.fixture.sends === before + 1, 'screen-reader label or aria-hidden query-text-line blocked receipt');
     });
     await check(`${provider}: flattened result and repair-feedback headers confirm a single send`, async () => {
       for (const header of ['[TOOL_RESULT id="flat-result" status="OK"]', '[BRIDGE_ERROR id="flat-error" type="invalid_request"]']) {

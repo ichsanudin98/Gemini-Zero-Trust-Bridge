@@ -107,10 +107,10 @@
     assert(!bad.$('feedback').hidden, 'pairing error missing');
   });
   await check('appearance survives reopening without restoring permissions or credentials', async () => {
-    let e = await frame(); e.$('advanced').open = true; e.$('accessSection').open = true; await wait();
+    let e = await frame(); e.$('advanced').open = true; e.$('accessSection').open = true; await e.change('attentionChime', true); await wait();
     await e.change('workMode', 'edit');
     e = await frame();
-    assert(e.$('advanced').open && e.$('accessSection').open, 'appearance not restored');
+    assert(e.$('advanced').open && e.$('accessSection').open && e.$('attentionChime').checked, 'appearance not restored');
     assert(e.w.ZT.policyMode(e.w.popupFixture.state.autoPolicy) === 'manual', 'appearance granted permissions');
     const saved = JSON.stringify(window.popupAppearanceFixture);
     assert(!saved.includes('token') && !saved.includes('autoRead') && !saved.includes('autoSend'), 'appearance contains security state');

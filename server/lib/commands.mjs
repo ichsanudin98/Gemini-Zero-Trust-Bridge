@@ -36,7 +36,11 @@ export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChi
       else output.push(chunk);
     };
     child.stdout.on('data', collect); child.stderr.on('data', collect);
-    child.once('error', err => { clearTimeout(timer); reject(err); });
+    child.once('error', err => {
+      clearTimeout(timer);
+      if (err.code === 'ENOENT') reject(new Error(`Perintah "${bin}" tidak ditemukan (ENOENT). Pastikan terpasang di PATH atau ubah toolchain di popup.`));
+      else reject(err);
+    });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
       if (failure) reject(failure);
@@ -133,7 +137,14 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
   }
   async function execute(command, args, policy) {
-    if (!allowedCommands(policy).includes(command)) throw new Error('Perintah belum diizinkan. Pilih toolchain di Akses perintah.');
+    const allowed = allowedCommands(policy);
+    if (!allowed.includes(command)) {
+      const safeCmd = String(command).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40);
+      if (['touch', 'mkdir'].includes(command)) throw new Error(`Perintah "${safeCmd}" tidak tersedia di bridge. Gunakan write_file (dengan "expectedHash": "missing") untuk membuat file baru beserta folder induknya.`);
+      if (['cat', 'head', 'tail', 'sed', 'awk', 'grep', 'rg', 'find'].includes(command)) throw new Error(`Perintah "${safeCmd}" tidak tersedia di bridge. Gunakan read_file, read_files, search_text, atau list_files.`);
+      if (Object.values(TOOLCHAINS).flat().includes(command)) throw new Error(`Toolchain "${safeCmd}" belum diaktifkan pada workspace. Minta user mengaktifkannya di popup → Akses perintah.`);
+      throw new Error(`Perintah "${safeCmd}" tidak ada di allowlist bridge (${allowed.join(', ')}). Gunakan tool file bridge atau toolchain yang diizinkan.`);
+    }
     if (!Array.isArray(args) || args.length > 200 || args.some(x => typeof x !== 'string' || x.includes('\0'))) throw new Error('args harus array string (maksimum 200).');
     if (command === 'ls') {
       const flags = args.filter(x => x.startsWith('-'));
@@ -172,6 +183,22 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
     return launch(bin, prepared);
   }
+  async function dirtyFiles() {
+    try {
+      await checkRepo();
+      const raw = await launch('git', [...gitPrefix, 'status', '--porcelain=v1', '-z', '-uall']);
+      if (raw.code !== 0 || !raw.output) return [];
+      const tokens = raw.output.split('\0'), files = [];
+      for (let i = 0; i < tokens.length && files.length < 40; i++) {
+        const entry = tokens[i];
+        if (!entry || entry.length < 4) continue;
+        const status = entry.slice(0, 2), filePath = entry.slice(3);
+        if (status[0] === 'R' || status[0] === 'C') i++;
+        try { files.push(explicitFile(filePath, { deleted: true })); } catch { /* skip sensitive or non-regular paths */ }
+      }
+      return [...new Set(files)];
+    } catch { return []; }
+  }
   async function preflight() {
     if (!dockerImage) return;
     try {
@@ -188,5 +215,5 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
     await Promise.all([...containers].map(name => run('docker', ['rm', '-f', name], { cwd: ws.root, timeout: 1500 }).catch(() => {})));
   }
-  return { execute, preflight, shutdown };
+  return { execute, preflight, shutdown, dirtyFiles };
 }

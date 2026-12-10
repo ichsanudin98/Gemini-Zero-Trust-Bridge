@@ -55,8 +55,9 @@ export function skillLibrary({ workspacePath, roots = defaultSkillRoots(workspac
     });
   }
   function safeFile(entry, relative) {
+    const parts = typeof relative === 'string' ? relative.split('/') : [];
     if (typeof relative !== 'string' || !relative || relative.length > 500 || relative.includes('\\') || relative.includes('\0') || path.isAbsolute(relative)
-      || relative.split('/').some(part => part === '..' || sensitiveName(part))) throw new Error('Path resource skill tidak valid.');
+      || parts.some((part, i) => part === '..' || sensitiveName(part, i < parts.length - 1))) throw new Error('Path resource skill tidak valid.');
     if (blocked(relative) || !textExtensions.has(path.extname(relative).toLowerCase())) throw new Error('Resource skill ini tidak didukung.');
     const rootsNow = activeRoots();
     if (!rootsNow.some(root => root.real === entry.root && within(root.real, entry.dir)) || fs.realpathSync(entry.dir) !== entry.dir) throw new Error('Sumber skill berubah; muat ulang katalog.');
@@ -96,7 +97,7 @@ export function skillLibrary({ workspacePath, roots = defaultSkillRoots(workspac
         }
         for (const child of fs.readdirSync(real, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
           if (visited >= 10000 || found.length >= 500) { scanLimited = true; break; }
-          if (!ignored.has(child.name) && !sensitiveName(child.name) && !blocked(child.name) && (child.isDirectory() || child.isSymbolicLink())) visit(path.join(real, child.name), source, depth + 1);
+          if (!ignored.has(child.name) && !sensitiveName(child.name, child.isDirectory()) && !blocked(child.name) && (child.isDirectory() || child.isSymbolicLink())) visit(path.join(real, child.name), source, depth + 1);
         }
       } catch { /* Invalid or unreadable bundles are not exported. */ }
     }
@@ -119,8 +120,9 @@ export function skillLibrary({ workspacePath, roots = defaultSkillRoots(workspac
   }
   function read({ skillId, path: relative = 'SKILL.md', startLine = 1, endLine, knownHash } = {}) {
     if (typeof skillId !== 'string' || !/^skill-[a-f0-9]{24}$/.test(skillId)) throw new Error('skillId harus berasal dari katalog list_skills.');
-    scan(true);
-    const entry = entries.find(entry => entry.id === skillId);
+    scan();
+    let entry = entries.find(entry => entry.id === skillId);
+    if (!entry) { scan(true); entry = entries.find(entry => entry.id === skillId); }
     if (!entry) throw new Error('Skill tidak tersedia atau diblokir. Muat ulang list_skills.');
     let text;
     try { text = safeFile(entry, relative); }

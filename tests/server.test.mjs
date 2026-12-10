@@ -342,3 +342,110 @@ test('read_files reads multiple files with hashes, knownHash, paging budget and 
   assert.equal(paged.ok, true); assert.equal(paged.nextIndex, 1); assert.match(paged.output, /\[nextIndex=1\]$/);
   assert.equal((await f.execute('read_files', { files: [{ filePath: 'a.txt' }, { filePath: '.env' }] })).ok, false);
 });
+
+test('expanded sensitiveName blocks credential artifacts while allowing source files and directories', async t => {
+  const f = await fixture(); t.after(f.close);
+  fs.mkdirSync(path.join(f.root, 'src', 'tokens'), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'src', 'tokens', 'token_utils.py'), 'def make_token(): return 1\n');
+  fs.writeFileSync(path.join(f.root, 'src', 'tokens', 'tokens.css'), ':root { --token-gap: 4px; }\n');
+  for (const blocked of ['.npmrc', '.pypirc', 'oauth_creds.json', 'token.json', 'secret.yaml', 'app.tfstate', 'kubeconfig', 'dev.sqlite']) {
+    fs.writeFileSync(path.join(f.root, blocked), 'dummy');
+    assert.equal((await f.execute('read_file', { filePath: blocked })).ok, false, `expected ${blocked} blocked`);
+  }
+  assert.equal((await f.execute('read_file', { filePath: 'src/tokens/token_utils.py' })).ok, true);
+  assert.equal((await f.execute('read_file', { filePath: 'src/tokens/tokens.css' })).ok, true);
+  const listed = await f.execute('list_files', { dir: 'src/tokens', depth: 2 });
+  assert.equal(listed.ok, true);
+  assert.match(listed.output, /token_utils\.py/);
+  assert.doesNotMatch(listed.output, /\.npmrc|oauth_creds\.json|token\.json|app\.tfstate/);
+});
+
+test('run_command redacts secrets before clipping output and errors', async t => {
+  const f = await fixture(); t.after(f.close);
+  fs.writeFileSync(path.join(f.root, 'leak.mjs'), [
+    'console.log("OPENAI=sk-proj-1234567890abcdef");',
+    'console.log("Authorization: Bearer superSecretBearer123");',
+    'console.log("https://bot:pass987@example.com/hook");',
+    'console.log("x".repeat(15000));',
+    'console.log("AIzaSyA123456789012345678901234567890123");',
+    'process.exit(1);',
+  ].join('\n'));
+  const res = await f.post('/execute', { ...f.call('run_command', { command: 'node', args: ['leak.mjs'] }), progressCursor: f.progressCursor });
+  assert.equal(res.ok, false);
+  assert.doesNotMatch(res.error, /1234567890abcdef|superSecretBearer123|pass987|AIzaSyA/);
+  assert.match(res.error, /\[redacted\]/);
+});
+
+test('POST /undo reverts edits only when current file hash still matches newHash', async t => {
+  const f = await fixture(); t.after(f.close);
+  const read1 = await f.execute('read_file', { filePath: 'sample.txt' });
+  const preview = await f.post('/preview', f.call('patch_file', { filePath: 'sample.txt', oldText: 'beta', newText: 'gamma', expectedHash: read1.fileHash }));
+  const applied = await f.post('/execute', { ...f.call('patch_file', { filePath: 'sample.txt', oldText: 'beta', newText: 'gamma', expectedHash: read1.fileHash }), approvalId: preview.approvalId, progressCursor: f.progressCursor });
+  assert.equal(applied.ok, true); assert.ok(applied.undoId);
+  f.progressCursor = applied.progressCursor;
+  assert.equal(fs.readFileSync(path.join(f.root, 'sample.txt'), 'utf8'), 'alpha\ngamma\n');
+  // Tamper externally -> rollback must fail closed.
+  fs.writeFileSync(path.join(f.root, 'sample.txt'), 'alpha\nmanual\n');
+  const blocked = await f.post('/undo', { undoId: applied.undoId, context: f.call('patch_file', { filePath: 'sample.txt' }).context });
+  assert.equal(blocked.ok, false);
+  // Restore expected hash -> rollback succeeds and reverts to original text.
+  fs.writeFileSync(path.join(f.root, 'sample.txt'), 'alpha\ngamma\n');
+  const undone = await f.post('/undo', { undoId: applied.undoId, context: f.call('patch_file', { filePath: 'sample.txt' }).context });
+  assert.equal(undone.ok, true);
+  assert.equal(fs.readFileSync(path.join(f.root, 'sample.txt'), 'utf8'), 'alpha\nbeta\n');
+  // Re-using same undoId must fail.
+  const reused = await f.post('/undo', { undoId: applied.undoId, context: f.call('patch_file', { filePath: 'sample.txt' }).context });
+  assert.equal(reused.ok, false);
+  // Creating new file and undoing deletes the created file.
+  f.progressCursor = undone.progressCursor;
+  const createPreview = await f.post('/preview', f.call('write_file', { filePath: 'created.txt', content: 'new\n', expectedHash: 'missing' }));
+  const created = await f.post('/execute', { ...f.call('write_file', { filePath: 'created.txt', content: 'new\n', expectedHash: 'missing' }), approvalId: createPreview.approvalId, progressCursor: f.progressCursor });
+  assert.equal(fs.existsSync(path.join(f.root, 'created.txt')), true);
+  const removed = await f.post('/undo', { undoId: created.undoId, context: f.call('write_file', { filePath: 'created.txt' }).context });
+  assert.equal(removed.ok, true); assert.equal(removed.deleted, true);
+  assert.equal(fs.existsSync(path.join(f.root, 'created.txt')), false);
+});
+
+test('POST /handoff-context lists dirty Git files excluding sensitive paths', async t => {
+  const f = await fixture({ git: true }); t.after(f.close);
+  fs.writeFileSync(path.join(f.root, 'dirty.txt'), 'changed\n');
+  fs.writeFileSync(path.join(f.root, '.npmrc'), '//registry.npmjs.org/:_authToken=secret\n');
+  const ctx = await f.post('/handoff-context', { context: f.call('read_progress').context });
+  assert.equal(ctx.ok, true);
+  assert(ctx.dirtyFiles.includes('dirty.txt'));
+  assert(!ctx.dirtyFiles.includes('.npmrc'));
+});
+
+test('search_text skips .venv and __pycache__ while finding project matches', async t => {
+  const f = await fixture(); t.after(f.close);
+  fs.mkdirSync(path.join(f.root, '.venv', 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(f.root, '.venv', 'lib', 'ignored.py'), 'NEEDLE_TOKEN\n');
+  fs.writeFileSync(path.join(f.root, 'app.py'), 'def fn(): return "Needle_Token"\n');
+  const res = await f.execute('search_text', { query: 'needle_token' });
+  assert.equal(res.ok, true);
+  assert.match(res.output, /app\.py:1:/);
+  assert.doesNotMatch(res.output, /\.venv/);
+});
+
+test('edit preview and command allowlist errors give self-healing hints', async t => {
+  const f = await fixture(); t.after(f.close);
+  const missingHash = await f.post('/preview', f.call('write_file', { filePath: 'brand-new.ts', content: 'export {};\n' }));
+  assert.equal(missingHash.ok, false);
+  assert.match(missingHash.error, /"expectedHash": "missing"/);
+  const touchRes = await f.execute('run_command', { command: 'touch', args: ['brand-new.ts'] });
+  assert.equal(touchRes.ok, false);
+  assert.match(touchRes.error, /write_file.*"expectedHash": "missing"/);
+  const npmRes = await f.execute('run_command', { command: 'npm', args: ['test'] });
+  assert.equal(npmRes.ok, false);
+  assert.match(npmRes.error, /Toolchain "npm" belum diaktifkan/);
+  fs.writeFileSync(path.join(f.root, 'crlf.txt'), 'a\r\nb\r\n');
+  const r = await f.execute('read_file', { filePath: 'crlf.txt' });
+  const crlfPatch = await f.post('/preview', f.call('patch_file', { filePath: 'crlf.txt', oldText: 'a\nc', newText: 'x', expectedHash: r.fileHash }));
+  assert.equal(crlfPatch.ok, false);
+  assert.match(crlfPatch.error, /CRLF/);
+});
+
+
+
+
+
