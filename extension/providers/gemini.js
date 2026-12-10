@@ -5,4 +5,6 @@ ZT.adapters.gemini = () => ZT.createAdapter({
   stop: ['button[aria-label*="Stop response" i]', 'button[aria-label*="Stop generating" i]', 'button[aria-label*="Hentikan" i]', 'button.stop-button'],
   streaming: 'model-response [aria-busy="true"], model-response[aria-busy="true"]',
   responses: 'model-response', turns: 'user-query, model-response', users: 'user-query',
+  fileInputs: ['input[type="file"][name="Filedata"]', 'uploader input[type="file"]', 'input[type="file"]'],
+  dropTargets: ['rich-textarea', '.text-input-field', 'div.ql-editor'],
 });

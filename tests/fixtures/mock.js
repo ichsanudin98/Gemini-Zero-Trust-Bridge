@@ -69,8 +69,9 @@ function fixtureAddUser(text) {
 }
 document.addEventListener('paste', event => {
   if (event.target !== fixtureEditor && !fixtureEditor.contains(event.target)) return;
+  const value = event.clipboardData?.getData('text/plain');
+  if (!value && event.clipboardData?.files?.length) return;
   event.preventDefault();
-  const value = event.clipboardData.getData('text/plain');
   if (fixtureEditor.tagName === 'TEXTAREA') fixtureEditor.value += value;
   else {
     const last = fixtureEditor.lastElementChild, anchor = getSelection().anchorNode;

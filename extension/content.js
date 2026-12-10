@@ -73,11 +73,15 @@
   }
   function addLog(item, status) {
     let args = Object.fromEntries(Object.entries(item.call.args).map(([key, value]) => [key, typeof value === 'string' && value.length > 3000 ? `${value.slice(0, 3000)}\n[riwayat argumen dipotong]` : value]));
-    if (JSON.stringify(args).length > 6000) args = { summary: `${JSON.stringify(args).slice(0, 5500)} [riwayat argumen dipotong]` };
+    const argsJson = JSON.stringify(args);
+    if (argsJson.length > 6000) args = { summary: `${argsJson.slice(0, 5500)} [riwayat argumen dipotong]` };
     logs.unshift({ call: { ...item.call, args }, formatted: item.formatted || '', status, isAuto: Boolean(item.isAuto), time: new Date().toLocaleTimeString('id-ID'), error: item.error || '',
       ...(item.result?.undoId ? { undoId: item.result.undoId } : {}), ...(item.undone ? { undone: true } : {}) });
     logs.length = Math.min(logs.length, 40);
-    while (JSON.stringify(logs).length > 700000 && logs.length > 1) logs.pop();
+    const estSize = log => (log.formatted?.length || 0) + (log.error?.length || 0) + 1200;
+    let totalEst = logs.reduce((sum, log) => sum + estSize(log), 0);
+    while (totalEst > 650000 && logs.length > 1) totalEst -= estSize(logs.pop());
+    while (logs.length > 1 && JSON.stringify(logs).length > 700000) logs.pop();
     persist();
   }
   async function sync() {
@@ -136,20 +140,31 @@
     baseline = new WeakMap(adapter.responseNodes().map(node => [node, node.textContent])); oldUsers = new Map(adapter.userNodes().map(node => [node, adapter.userText(node)])); armed = true; auto.steps = 0; formatAttempts = 0;
     ZT.message({ type: 'RESET_AUTO_STEPS', context: context() });
   }
+  function flushStalePending() {
+    for (const pending of [...queue.items.values()]) {
+      if (pending.state === 'PENDING' && pending.source?.isConnected
+        && (!adapter.requestIsActive(pending.source) || adapter.isSupersededTurn?.(pending.source))) {
+        queue.finish(pending); addLog(pending, 'STALE');
+      }
+    }
+  }
   function reconcileSent() {
     if (!queue.items.size) return;
     const receipts = adapter.userNodes().map(node => { const text = adapter.userText(node); return { node, text, receipt: ZT.deliveryReceipt(text) }; }).filter(x => x.receipt || x.text.startsWith('[BRIDGE_ERROR ') || x.text.startsWith('[WORKSPACE_SYNC '));
     for (const item of [...queue.items.values()]) {
       if (item.inserting || ['RUNNING', 'PREVIEWING'].includes(item.state)) continue;
-      const submitted = (item.formatted && item.deliverySnapshot && adapter.findDelivery(item.formatted, item.deliverySnapshot)) || receipts.find(({ node, text, receipt }) => ((receipt?.id === item.call.id && (!receipt.tool || receipt.tool === item.call.tool) && (!item.formatted || ZT.matchesDelivery(text, item.formatted)))
-        || (item.formatted && text.includes(item.formatted.trim())))
-        && ((item.source?.isConnected && (item.source.compareDocumentPosition(node) & 4)) || (item.syncProgress && !item.priorUsers.has(node))));
+      const deliveryText = item.deliveryText || item.formatted;
+      const submitted = (deliveryText && item.deliverySnapshot && adapter.findDelivery(deliveryText, item.deliverySnapshot))
+        || receipts.find(({ node, text, receipt }) => ((receipt?.id === item.call.id && (!receipt.tool || receipt.tool === item.call.tool) && (!deliveryText || ZT.matchesDelivery(text, deliveryText)))
+          || (Array.isArray(item.deliveryGroup) && receipt && deliveryText && ZT.matchesDelivery(text, deliveryText))
+          || (deliveryText && text.includes(deliveryText.trim())))
+          && ((item.source?.isConnected && (item.source.compareDocumentPosition(node) & 4)) || (item.syncProgress && !item.priorUsers.has(node))));
       if (!submitted) continue;
       // A submitted result is a receipt, never a reason to execute the call again.
       item.formatted ||= adapter.userText(submitted.node);
       queue.finish(item); acknowledgeProgress(item.progressCursor || item.result?.progressCursor, false); addLog(item, 'SENT');
       if (auto.waiting?.kind === 'receipt') auto.waiting = null;
-      notice('Terkirim · hasil dipindahkan ke riwayat.', { transient: true });
+      notice(Array.isArray(item.deliveryGroup) && item.deliveryGroup.length > 1 ? `Terkirim · ${item.deliveryGroup.length} hasil dipindahkan ke riwayat.` : 'Terkirim · hasil dipindahkan ke riwayat.', { transient: true });
       if (item.stopReason) { auto.pause(item.stopReason, 'repeated'); notice(item.stopReason); item.stopReason = ''; }
       else if (auto.pauseKind === 'delivery') { auto.resume(); notice(''); }
     }
@@ -160,11 +175,13 @@
     const scanStart = performance.now();
     try {
       reconcileSent();
+      flushStalePending();
       let waitForStable = false;
       const generating = adapter.isGenerating();
       for (const entry of adapter.blocks({ activeOnly: true })) {
         const { block, text, response } = entry;
         if (suppressed.has(block)) continue;
+        if (adapter.isSupersededTurn?.(response)) continue;
         if (!text.includes('"__agent_bridge__"')) continue;
         let observation = observations.get(block);
         if (!observation || observation.text !== text) {
@@ -209,6 +226,7 @@
       if (state.conversationId?.includes('#')) { const users = adapter.userNodes(); if (users.length) newChatUsers = users; }
       if (waitForStable) { clearTimeout(scanTimer); scanTimer = setTimeout(scan, 1300); }
       lastScanMs = Math.round((performance.now() - scanStart) * 10) / 10;
+      scanning = false;
       reconcileSent(); render(); processAuto();
     } catch (err) { auto.pause(`Pemindai dijeda: ${err.message}`); notice(auto.reason); }
     finally { lastScanMs = Math.round((performance.now() - scanStart) * 10) / 10; scanning = false; }
@@ -302,71 +320,130 @@
     if (automatic && result.retryable && !result.dispatched && valid(item) && !auto.paused) waitForDelivery(item, result);
     else { auto.pause(result.error, 'delivery'); notice(result.error); }
   }
-  async function insert(item, automatic = false) {
-    if (!valid(item) || !item.formatted || item.inserting) return false;
-    item.inserting = true;
+  const inlineLimit = () => ZT.INLINE_RESULT_LIMIT || 2500;
+  const batchLimit = () => ZT.BATCH_RESULT_LIMIT || 5000;
+  const isReadBatchTool = call => ZT.readTools.has(call?.tool) || (call?.tool === 'run_command' && ZT.commandKind(call) === 'read');
+  const formatInlineEntry = (entry, limit) => {
+    const raw = entry.formatted || '';
+    if (entry.syncProgress || raw.length <= limit) return raw;
+    return ZT.formatInlineClipped(entry.call, entry.result, raw, limit);
+  };
+  async function insertBatch(rawItems, automatic = false) {
+    const items = rawItems.filter(item => valid(item) && item.formatted && !item.inserting);
+    if (!items.length) return false;
+    const primary = items[0];
+    if (items.length === 1 && primary.syncProgress && primary.formatted.length > 16000) {
+      auto.pause('Output terlalu besar. Gunakan Copy atau .txt.', 'delivery'); notice(auto.reason); return false;
+    }
+    const perLimit = items.length === 1 ? inlineLimit() : Math.max(420, Math.floor(batchLimit() / items.length) - 20);
+    const deliveryText = items.length === 1
+      ? formatInlineEntry(primary, perLimit)
+      : items.map(entry => formatInlineEntry(entry, perLimit)).join('\n\n');
+    const clippedCount = items.filter(entry => !entry.syncProgress && entry.formatted.length > perLimit).length;
+    for (const entry of items) {
+      entry.inserting = true;
+      entry.deliveryText = deliveryText;
+      entry.deliveryGroup = items.length > 1 ? items : null;
+    }
     try {
-      const latest = await fresh(item);
+      const latest = await fresh(primary);
       if (automatic && (auto.paused || !latest.autoPolicy.autoInsert)) return false;
-      if (item.formatted.length > 16000) { auto.pause('Output terlalu besar. Gunakan Copy atau .txt.', 'delivery'); notice(auto.reason); return false; }
-      item.deliverySnapshot ||= adapter.captureDelivery(item.formatted);
-      item.deliveryPhase = 'Memastikan hasil masuk…'; render();
-      const result = item.state === 'IN_DRAFT'
-        ? { ok: true, draft: item.draft }
-        : await adapter.insert(item.formatted, { requireEmpty: automatic, resumeDraft: item.pendingDraft, cancelled: () => !valid(item) || (automatic && (auto.paused || !state.autoPolicy.autoInsert)) });
-      if (!valid(item)) return false;
-      if (!result.ok) { deliveryFailure(item, result, automatic); return false; }
+      const snapshot = primary.deliverySnapshot || adapter.captureDelivery(deliveryText);
+      for (const entry of items) {
+        entry.deliverySnapshot ||= snapshot;
+        entry.deliveryPhase = 'Memastikan hasil masuk…';
+      }
+      render();
+      const allInDraft = items.every(entry => entry.state === 'IN_DRAFT');
+      const result = allInDraft
+        ? { ok: true, draft: primary.draft }
+        : await adapter.insert(deliveryText, { requireEmpty: automatic, resumeDraft: primary.pendingDraft, cancelled: () => !items.every(valid) || (automatic && (auto.paused || !state.autoPolicy.autoInsert)) });
+      if (!items.every(valid)) return false;
+      if (!result.ok) {
+        for (const extra of items.slice(1)) {
+          if (result.needsInsert) { extra.state = extra.result?.ok ? 'READY' : 'ERROR'; extra.draft = null; }
+          if (result.expectedDraft) extra.pendingDraft = result.expectedDraft;
+        }
+        deliveryFailure(primary, result, automatic);
+        return false;
+      }
       auto.waiting = null;
-      item.pendingDraft = null; item.state = 'IN_DRAFT'; item.draft = result.draft;
+      for (const entry of items) { entry.pendingDraft = null; entry.state = 'IN_DRAFT'; entry.draft = result.draft; }
       let sent = false;
-      if (automatic && latest.autoPolicy.autoSend && !item.sendDispatched) {
-        await fresh(item);
+      if (automatic && latest.autoPolicy.autoSend && !items.some(entry => entry.sendDispatched)) {
+        await fresh(primary);
         if (state.autoPolicy.autoSend && state.autoPolicy.autoInsert && !auto.paused) {
           // Arm the next response before clicking, without resetting the step budget.
           baseline = new WeakMap(adapter.responseNodes().map(node => [node, node.textContent])); oldUsers = new Map(adapter.userNodes().map(node => [node, adapter.userText(node)])); armed = true;
-          if (item.syncProgress) for (const entry of adapter.blocks()) suppressed.add(entry.block);
-          item.deliveryPhase = 'Mengirim…'; render();
-          const response = await adapter.send(result.draft, () => !valid(item) || auto.paused || !state.autoPolicy.autoSend);
-          if (response.receiptSnapshot) item.deliverySnapshot = response.receiptSnapshot;
-          sent = response.ok; item.sendDispatched = Boolean(response.dispatched || sent);
-          if (!sent) deliveryFailure(item, response, automatic);
+          if (items.some(entry => entry.syncProgress)) for (const entry of adapter.blocks()) suppressed.add(entry.block);
+          for (const entry of items) entry.deliveryPhase = 'Mengirim…';
+          render();
+          const response = await adapter.send(result.draft, () => !items.every(valid) || auto.paused || !state.autoPolicy.autoSend);
+          for (const entry of items) {
+            if (response.receiptSnapshot) entry.deliverySnapshot = response.receiptSnapshot;
+            entry.sendDispatched = Boolean(response.dispatched || response.ok);
+          }
+          sent = response.ok;
+          if (!sent) {
+            if (response.needsInsert) for (const extra of items.slice(1)) { extra.state = extra.result?.ok ? 'READY' : 'ERROR'; extra.draft = null; }
+            deliveryFailure(primary, response, automatic);
+          }
         }
       }
-      if (!valid(item)) return false;
-      if (sent) { deliveryWait = null; auto.waiting = null; clearTimeout(recoveryTimer); queue.finish(item); acknowledgeProgress(item.progressCursor || item.result?.progressCursor, false); addLog(item, 'SENT');
-      notice('Terkirim · hasil dipindahkan ke riwayat.', { transient: true }); }
-      if (item.stopReason && (!automatic || sent || !latest.autoPolicy.autoSend)) { auto.pause(item.stopReason, 'repeated'); notice(item.stopReason); item.stopReason = ''; }
+      if (!items.every(valid)) return false;
+      if (sent) {
+        deliveryWait = null; auto.waiting = null; clearTimeout(recoveryTimer);
+        for (const entry of items) {
+          queue.finish(entry);
+          acknowledgeProgress(entry.progressCursor || entry.result?.progressCursor, false);
+          addLog(entry, 'SENT');
+        }
+        notice(items.length > 1 ? `Terkirim · ${items.length} hasil dipindahkan ke riwayat.` : 'Terkirim · hasil dipindahkan ke riwayat.', { transient: true });
+      }
+      const stopReason = items.map(entry => entry.stopReason).find(Boolean) || '';
+      if (stopReason && (!automatic || sent || !latest.autoPolicy.autoSend)) {
+        auto.pause(stopReason, 'repeated'); notice(stopReason);
+        for (const entry of items) entry.stopReason = '';
+      }
       render();
-      if (!automatic && auto.pauseKind !== 'repeated') notice('Output masuk ke draft. Tekan Kirim untuk melanjutkan.', { transient: true });
+      if (!automatic && auto.pauseKind !== 'repeated') {
+        notice(clippedCount
+          ? `Output dipotong inline ke batas ${inlineLimit()} karakter dan masuk draft. Gunakan Lampirkan file atau .txt di Lainnya jika butuh utuh.`
+          : items.length > 1
+            ? `${items.length} hasil digabung ke draft. Tekan Kirim untuk melanjutkan.`
+            : 'Output masuk ke draft. Tekan Kirim untuk melanjutkan.', { transient: !clippedCount });
+      }
       return true;
     } catch (err) { auto.pause(err.message, 'delivery'); notice(err.message); return false; }
-    finally { item.inserting = false; item.deliveryPhase = null; reconcileSent(); render(); }
+    finally {
+      for (const entry of items) { entry.inserting = false; entry.deliveryPhase = null; }
+      reconcileSent(); render();
+    }
   }
+  const insert = (item, automatic = false) => insertBatch([item], automatic);
   async function processAuto() {
     const policy = state.autoPolicy || ZT.defaultPolicy();
     if (auto.waiting?.nextAt > Date.now()) return;
-    if (switching || !state.bound || busyItem || auto.busy || auto.paused || adapter.isGenerating()) return;
+    if (switching || !state.bound || scanning || busyItem || auto.busy || auto.paused || adapter.isGenerating()) return;
     // Never advance another operation while a dispatched result or execution remains uncertain.
     if ([...queue.items.values()].some(item => item.uncertain || item.sendDispatched)) return;
-    // Deliver completed work first, even at the execution limit or after manual approval.
-    const delivery = [...queue.items.values()].find(x => x.result && ['READY', 'ERROR', 'IN_DRAFT'].includes(x.state) && !x.sendDispatched
+    // Deliver completed work first, grouping ready results from the same assistant response.
+    const deliverables = [...queue.items.values()].filter(x => x.result && ['READY', 'ERROR', 'IN_DRAFT'].includes(x.state) && !x.sendDispatched
       && (!x.formatError || (policy.autoSend && (x.formatFeedbackCounted || formatAttempts < 2))) && policy.autoInsert && (x.state !== 'IN_DRAFT' || policy.autoSend));
-    if (delivery) {
+    if (deliverables.length) {
+      const first = deliverables[0];
+      const deliveryGroup = (first.state === 'IN_DRAFT' || first.formatError || first.syncProgress || !first.source)
+        ? [first]
+        : deliverables.filter(x => x.source === first.source && !x.formatError && !x.syncProgress && x.state !== 'IN_DRAFT').slice(0, 10);
       auto.busy = true;
       try {
-        if (delivery.formatError && !delivery.formatFeedbackCounted) { delivery.formatFeedbackCounted = true; formatAttempts++; }
-        await insert(delivery, true);
+        if (first.formatError && !first.formatFeedbackCounted) { first.formatFeedbackCounted = true; formatAttempts++; }
+        await insertBatch(deliveryGroup, true);
       } finally { auto.busy = false; render(); }
       if (!auto.paused) setTimeout(processAuto, 300);
       return;
     }
-    // Admission identifies current task requests. Execution follows the live
-    // permissions only; there is no second, frozen permission on each item.
-    for (const pending of [...queue.items.values()]) {
-      if (pending.state === 'PENDING' && pending.source?.isConnected && !adapter.requestIsActive(pending.source)) {
-        queue.finish(pending); addLog(pending, 'STALE');
-      }
-    }
+    flushStalePending();
     const item = [...queue.items.values()].find(x => x.state === 'PENDING' && ZT.autoEligible(x.call, policy, state));
     if (!item) return;
     if (!(await ensureProgress(null, true))) return;
@@ -377,9 +454,31 @@
         if (item.formatted && state.autoPolicy.autoInsert) await insert(item, true);
         return;
       }
-      // Auto-Edit is an explicit opt-in; it uses the same preview/hash check as a manual approval.
-      if (!(await run(item, true))) return;
-      if (state.autoPolicy.autoInsert && !auto.paused) await insert(item, true);
+      if (!isReadBatchTool(item.call)) {
+        // Edit tools and mutating commands run singly.
+        if (!(await run(item, true))) return;
+        if (state.autoPolicy.autoInsert && !auto.paused) await insert(item, true);
+        return;
+      }
+      // Execute all eligible non-mutating calls from the same assistant response together
+      // so the AI receives one combined [TOOL_RESULT] reply instead of looping per item.
+      const batch = item.source
+        ? [...queue.items.values()].filter(x => x.source === item.source && x.state === 'PENDING' && isReadBatchTool(x.call) && ZT.autoEligible(x.call, policy, state)).slice(0, 10)
+        : [item];
+      const completed = [];
+      for (const entry of batch) {
+        if (!valid(entry) || auto.paused || switching || adapter.isGenerating()) break;
+        if (completed.length && policy.maxSteps > 0 && auto.steps >= policy.maxSteps) {
+          auto.pause('Batas langkah tercapai. Tekan Lanjutkan.', 'limit');
+          break;
+        }
+        const ok = await run(entry, true);
+        if (entry.result && ['READY', 'ERROR'].includes(entry.state)) completed.push(entry);
+        if (!ok && (auto.paused || switching || [...queue.items.values()].some(q => q.syncProgress || q.uncertain))) break;
+      }
+      if (completed.length && state.autoPolicy.autoInsert && !auto.paused) {
+        await insertBatch(completed, true);
+      }
     } finally {
       auto.busy = false; render();
       if (!auto.paused) setTimeout(processAuto, 300);
@@ -510,10 +609,47 @@
       const expected = identity(state);
       const latest = await ZT.message({ type: 'GET_TAB_STATE' });
       if (!latest.ok || identity(latest.state) !== expected || path !== location.pathname) return notice('Konteks berubah. Buka log pada workspace yang sesuai.');
-      if (!entry.formatted || entry.formatted.length > 16000) return notice('Gunakan Copy atau .txt untuk output besar.');
-      const res = await adapter.insert(entry.formatted, { cancelled: () => identity(state) !== expected || path !== location.pathname }); notice(res.ok ? 'Output log masuk ke draft.' : res.error, { transient: res.ok });
+      if (!entry.formatted) return notice('Output log kosong.');
+      const text = entry.formatted.length > inlineLimit()
+        ? ZT.formatInlineClipped(entry.call, { ok: entry.status !== 'ERROR' && !entry.error }, entry.formatted, inlineLimit())
+        : entry.formatted;
+      const res = await adapter.insert(text, { cancelled: () => identity(state) !== expected || path !== location.pathname });
+      notice(res.ok ? (entry.formatted.length > inlineLimit() ? `Output log dipotong inline ke ${inlineLimit()} karakter dan masuk draft.` : 'Output log masuk ke draft.') : res.error, { transient: res.ok });
     },
-    download: item => downloadText(`${item.call.tool}_${item.call.id}.txt`, item.formatted || ''),
+    attach: async entry => {
+      const expected = identity(state);
+      const latest = await ZT.message({ type: 'GET_TAB_STATE' });
+      if (!latest.ok || identity(latest.state) !== expected || path !== location.pathname) return notice('Konteks berubah. Buka pada workspace yang sesuai.');
+      if (!entry?.formatted) return notice('Output kosong.');
+      const activeItem = valid(entry);
+      if (activeItem && entry.inserting) return;
+      if (activeItem) entry.inserting = true;
+      try {
+        const fileName = ZT.resultFileName(entry.call);
+        const resultMeta = entry.result || { ok: entry.status !== 'ERROR' && !entry.error };
+        const draftText = ZT.formatAttachmentDraft(entry.call, resultMeta, entry.formatted, fileName);
+        const attached = await adapter.attachFile(fileName, entry.formatted, { cancelled: () => identity(state) !== expected || path !== location.pathname });
+        let downloadedFallback = false;
+        if (!attached.ok) {
+          if (!attached.unsupportedAttachment) return notice(attached.error || 'Gagal melampirkan file.');
+          downloadText(fileName, entry.formatted);
+          downloadedFallback = true;
+        }
+        const res = await adapter.insert(draftText, { cancelled: () => identity(state) !== expected || path !== location.pathname });
+        if (!res.ok) return notice(res.error);
+        if (valid(entry)) {
+          entry.deliveryText = draftText; entry.deliveryGroup = null; entry.draft = res.draft; entry.state = 'IN_DRAFT';
+          entry.deliverySnapshot ||= adapter.captureDelivery(draftText);
+        }
+        notice(downloadedFallback
+          ? `File ${fileName} diunduh dan ringkasan masuk draft. Lampirkan file ke chat lalu tekan Kirim.`
+          : `File ${fileName} dilampirkan dan ringkasan masuk draft. Tekan Kirim untuk melanjutkan.`, { transient: !downloadedFallback });
+      } finally {
+        if (valid(entry)) entry.inserting = false;
+        reconcileSent(); render();
+      }
+    },
+    download: item => downloadText(ZT.resultFileName(item.call), item.formatted || ''),
     downloadDiff: item => downloadText(`diff_${item.call.id}.txt`, item.preview.diff),
     reject: async item => {
       if (!valid(item)) return;

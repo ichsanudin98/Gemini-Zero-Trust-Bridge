@@ -216,3 +216,37 @@ test('redactText, errorHint, and handoff modes obey budget and safety invariants
   assert(out.length <= 6200);
 });
 
+test('attachment draft preserves receipt matching, nextOffset, cursor and stays well below 2500 chars', () => {
+  const z = core();
+  assert.equal(z.INLINE_RESULT_LIMIT, 2500);
+  const call = { id: 'read_big', tool: 'read_file', args: { filePath: 'src/big.ts' } };
+  const result = { ok: true, output: 'line\n'.repeat(1200), page: { nextOffset: 20 }, progressCursor: { epoch: 'e1', revision: 4 } };
+  const full = z.formatResult(call, result);
+  assert(full.length > 2500);
+  const fileName = z.resultFileName(call);
+  assert.equal(fileName, 'read_file_read_big.txt');
+  const draft = z.formatAttachmentDraft(call, result, full, fileName);
+  assert(draft.length <= 900 && draft.includes(fileName));
+  assert(draft.includes('[Workspace cursor:{"epoch":"e1","revision":4}]'));
+  assert.equal(z.resultReceipt(draft).id, 'read_big');
+  assert(z.matchesDelivery(draft, full));
+});
+
+test('formatInlineClipped enforces 2500-char inline budget with line continuation hints and multi-receipt matching verifies batches', () => {
+  const z = core();
+  const call = { id: 'read_lines', tool: 'read_file', args: { filePath: 'src/app.ts' } };
+  const numberedBody = ['[src/app.ts:10-200/300 SHA256:' + 'a'.repeat(64) + ']', ...Array.from({ length: 120 }, (_, i) => `const line${i + 10} = "payload";`)].join('\n');
+  const full = z.formatResult(call, { ok: true, output: numberedBody, progressCursor: { epoch: 'e1', revision: 7 } });
+  assert(full.length > z.INLINE_RESULT_LIMIT);
+  const clipped = z.formatInlineClipped(call, { ok: true }, full);
+  assert(clipped.length <= z.INLINE_RESULT_LIMIT, `clipped length ${clipped.length} exceeded ${z.INLINE_RESULT_LIMIT}`);
+  assert(clipped.includes('OUTPUT DIPOTONG inline') && clipped.includes('startLine='));
+  assert(clipped.includes('[Workspace cursor:{"epoch":"e1","revision":7}]'));
+  assert.equal(z.resultReceipt(clipped).id, 'read_lines');
+
+  const combined = '[TOOL_RESULT id="b1" status="OK"]\nfirst\n\n[TOOL_RESULT id="b2" status="OK"]\nsecond';
+  assert.equal(z.resultReceipts(combined).length, 2);
+  assert(z.matchesDelivery(combined.replace(/\n/g, ''), combined));
+  assert(!z.matchesDelivery('[TOOL_RESULT id="b1" status="OK"]\nfirst', combined));
+});
+

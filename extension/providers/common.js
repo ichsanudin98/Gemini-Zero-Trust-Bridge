@@ -244,9 +244,84 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     }
     return null;
   };
+  const acceptsTextFile = input => {
+    const accept = String(input?.getAttribute('accept') || '').trim().toLowerCase();
+    if (!accept) return true;
+    return accept.split(',').map(part => part.trim()).some(token => token === '*/*' || token === 'text/*' || token === 'text/plain' || token === '.txt');
+  };
+  const findFileInput = el => {
+    const selectors = config.fileInputs?.length ? config.fileInputs : ['input[type="file"]'];
+    for (let node = el, depth = 0; node && node !== doc.body && node !== doc.documentElement && depth < 10; node = node.parentElement, depth++) {
+      for (const selector of selectors) {
+        const match = [...node.querySelectorAll(selector)].find(input => input.tagName === 'INPUT' && input.type === 'file' && !input.disabled && acceptsTextFile(input));
+        if (match) return match;
+      }
+    }
+    const pageInputs = [...new Set(selectors.flatMap(s => [...doc.querySelectorAll(s)]))]
+      .filter(input => input.tagName === 'INPUT' && input.type === 'file' && !input.disabled && acceptsTextFile(input));
+    return pageInputs.length === 1 ? pageInputs[0] : null;
+  };
+  async function attachFile(name, content, { type = 'text/plain', cancelled = () => false } = {}) {
+    const el = editor();
+    if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+    if (!el || busy()) return waitingEditor(busy() ? 'Menunggu AI selesai menjawab…' : undefined);
+    if (typeof DataTransfer !== 'function' || typeof File !== 'function') {
+      return { ok: false, retryable: false, unsupportedAttachment: true, fileName: name, error: 'Browser tidak mendukung lampiran file otomatis.' };
+    }
+    const cleanName = String(name || 'result.txt').replace(/[^\w.-]/g, '_');
+    const file = new File([String(content || '')], cleanName, { type });
+    const buildTransfer = () => { const dt = new DataTransfer(); dt.items.add(file); return dt; };
+    const input = findFileInput(el);
+    if (input) {
+      try {
+        const dt = buildTransfer();
+        input.files = dt.files;
+        if (input.files?.length) {
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          await wait(180);
+          if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+          return { ok: true, method: 'file-input', fileName: cleanName };
+        }
+      } catch { /* Fall back to drop/paste when synthetic file-input assignment is rejected. */ }
+    }
+    const dropCandidates = [...new Set([
+      ...(config.dropTargets || []).flatMap(selector => [...doc.querySelectorAll(selector)]).filter(target => visible(target) && (target === el || target.contains(el) || el.contains(target))),
+      el,
+    ])];
+    for (const target of dropCandidates) {
+      if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+      try {
+        const dt = buildTransfer();
+        const DragCtor = typeof DragEvent === 'function' ? DragEvent : Event;
+        target.dispatchEvent(new DragCtor('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        const overEvent = new DragCtor('dragover', { bubbles: true, cancelable: true, dataTransfer: dt });
+        if (!('dataTransfer' in overEvent)) Object.defineProperty(overEvent, 'dataTransfer', { value: dt });
+        target.dispatchEvent(overEvent);
+        const dropEvent = new DragCtor('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+        if (!('dataTransfer' in dropEvent)) Object.defineProperty(dropEvent, 'dataTransfer', { value: dt });
+        target.dispatchEvent(dropEvent);
+        if (overEvent.defaultPrevented && dropEvent.defaultPrevented) {
+          await wait(180);
+          if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+          return { ok: true, method: 'drop', fileName: cleanName };
+        }
+      } catch { /* Try next drop target. */ }
+    }
+    return { ok: false, retryable: false, unsupportedAttachment: true, fileName: cleanName,
+      error: 'Upload lampiran otomatis tidak tersedia di halaman ini. Klik Lampirkan file atau Unduh .txt.' };
+  }
+  const isSupersededTurn = source => {
+    if (!source?.isConnected) return true;
+    const responses = responseNodes();
+    if (!isResponseActive(source, lastHumanUser(), responses)) return true;
+    const sentAfter = userNodes().find(u => Boolean(source.compareDocumentPosition(u) & 4));
+    if (!sentAfter) return false;
+    return responses.some(r => r !== source && Boolean(sentAfter.compareDocumentPosition(r) & 4));
+  };
   return {
     id: config.id, name: config.name,
-    capabilities: { scan: true, insert: true, autoSend: true, handoff: true },
+    capabilities: { scan: true, insert: true, attach: true, autoSend: true, handoff: true },
     conversationPath: () => loc.pathname,
     summary: node => {
       const copy = node.cloneNode(true);
@@ -256,6 +331,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     editor, isEditor, isGenerating: busy, responseNodes, userNodes,
     // Tool results are continuations of the same task, not a new user request.
     requestIsActive: response => isResponseActive(response, lastHumanUser(), responseNodes()),
+    isSupersededTurn,
     userText, captureDelivery, findDelivery,
     afterNewUser: (response, oldUsers) => {
       const latest = userNodes().at(-1);
@@ -280,7 +356,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     },
     diagnostics: () => ({ provider: config.name, build: BUILD_VERSION, editor: Boolean(editor()), send: Boolean(sendButton()),
       delivery: lastDeliveryDiagnostic, responses: responseNodes().length, generating: busy(), draft: Boolean(editor() && text(editor()).trim()),
-      capabilities: { scan: true, insert: Boolean(editor()), autoSend: Boolean(editor() && sendButton()), handoff: true } }),
-    insert, send,
+      capabilities: { scan: true, insert: Boolean(editor()), attach: Boolean(editor()), autoSend: Boolean(editor() && sendButton()), handoff: true } }),
+    insert, attachFile, send,
   };
 };

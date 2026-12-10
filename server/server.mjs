@@ -27,7 +27,7 @@ function resultPage(items, bounds, scanLimited) {
   const { offset, limit } = bounds, selected = [];
   let length = 0;
   for (const item of items.slice(offset, offset + limit)) {
-    if (length + item.length + 1 > 12000) break;
+    if (selected.length && length + item.length + 1 > 2200) break;
     selected.push(item); length += item.length + 1;
   }
   const next = items.length > offset + selected.length ? offset + selected.length : null;
@@ -134,19 +134,30 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
               if (!object(item) || typeof item.filePath !== 'string' || !item.filePath) throw new Error('filePath wajib diisi.');
               const target = ws.resolve(item.filePath), text = ws.read(target, 512 * 1024), lines = text.split(/\r?\n/);
               const start = Math.max(1, Math.floor(Number(item.startLine)) || 1);
-              const end = Math.min(lines.length, start + 399, Math.max(start, Math.floor(Number(item.endLine)) || start + 249));
+              const requestedEnd = Math.floor(Number(item.endLine)) || (start + 99);
+              const maxEnd = Math.min(lines.length, start + 199, Math.max(start, requestedEnd));
               if (item.numbered !== undefined && typeof item.numbered !== 'boolean') throw new Error('numbered harus boolean.');
               const fileHash = hash(text);
               if (item.knownHash !== undefined && (typeof item.knownHash !== 'string' || !/^[a-f0-9]{64}$/.test(item.knownHash))) throw new Error('knownHash harus SHA256 dari hasil baca sebelumnya.');
               if (item.knownHash === fileHash) {
                 return { fileHash, unchanged: true, output: `[${item.filePath} SHA256:${fileHash}]\nTidak berubah. Gunakan isi yang sudah tersedia dalam konteks. Untuk bagian yang belum dibaca, baca tanpa knownHash.` };
               }
+              const formattedLines = [];
+              let used = 0;
+              for (let idx = start - 1; idx < maxEnd; idx++) {
+                const formattedLine = item.numbered ? `${idx + 1}: ${lines[idx]}` : lines[idx];
+                const addLen = (formattedLines.length ? 1 : 0) + formattedLine.length;
+                if (formattedLines.length && used + addLen > 2150) break;
+                formattedLines.push(formattedLine);
+                used += addLen;
+              }
+              const actualEnd = Math.min(lines.length, start + Math.max(formattedLines.length, 1) - 1);
               return {
                 fileHash,
                 unchanged: false,
-                output: `[${item.filePath}:${start}-${end}/${lines.length} SHA256:${fileHash}]\n`
-                  + lines.slice(start - 1, end).map((line, i) => item.numbered ? `${start + i}: ${line}` : line).join('\n')
-                  + (end < lines.length ? `\n[next startLine=${end + 1}]` : ''),
+                output: `[${item.filePath}:${start}-${actualEnd}/${lines.length} SHA256:${fileHash}]\n`
+                  + formattedLines.join('\n')
+                  + (actualEnd < lines.length ? `\n[next startLine=${actualEnd + 1}]` : ''),
               };
             };
             if (body.tool === 'read_file') {
@@ -164,7 +175,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
             for (const [index, item] of args.files.entries()) {
               const single = readSingleFile(item);
               const sep = parts.length ? 2 : 0;
-              if (parts.length && totalLen + sep + single.output.length > 12500) {
+              if (parts.length && totalLen + sep + single.output.length > 2300) {
                 nextIndex = index;
                 break;
               }

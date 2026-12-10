@@ -98,7 +98,7 @@ input { accent-color:var(--accent); }
   let noticeTimer;
   const notice = (text, { transient = false, tone } = {}) => {
     clearTimeout(noticeTimer);
-    const resolvedTone = tone || (/gagal|error|ditolak|dipakai ulang|terlalu besar|belum dapat|berubah|tidak valid/i.test(text) ? 'error' : /dijeda|menunggu|progres terbaru|periksa/i.test(text) ? 'warn' : 'info');
+    const resolvedTone = tone || (/gagal|error|ditolak|dipakai ulang|terlalu besar|belum dapat|berubah|tidak valid/i.test(text) ? 'error' : /dijeda|menunggu|progres terbaru|periksa|diunduh/i.test(text) ? 'warn' : 'info');
     $('notice').dataset.tone = resolvedTone;
     $('notice').textContent = text; $('notice').classList.toggle('hidden', !text);
     if (transient && text) noticeTimer = setTimeout(() => { $('notice').textContent = ''; $('notice').classList.add('hidden'); }, 3000);
@@ -180,6 +180,17 @@ input { accent-color:var(--accent); }
   const tabLabel = (id, text, count) => { $(id).replaceChildren(document.createTextNode(text), el('span', String(count), 'count')); };
   const toolsBar = shadow.querySelector('.tools'), tabsBar = shadow.querySelector('.tabs');
   let lastBodyKey = '';
+  const argsKeyCache = new WeakMap();
+  const argsKey = args => {
+    if (!args || typeof args !== 'object') return '';
+    let cached = argsKeyCache.get(args);
+    if (cached === undefined) {
+      const text = JSON.stringify(args);
+      cached = `${text.length}:${text.slice(0, 120)}:${text.slice(-64)}`;
+      argsKeyCache.set(args, cached);
+    }
+    return cached;
+  };
   function render({ adapter, state, queue, logs, auto, diagnostics, notes }) {
     $('title').textContent = 'Zero Trust Bridge';
     $('workspace').textContent = state.bound ? `${state.workspace} · ${adapter.name} · :${state.port}${state.dockerMode ? ' · Docker' : ''}` : 'Belum terhubung';
@@ -204,7 +215,7 @@ input { accent-color:var(--accent); }
     $('clear').textContent = mode === 'pending' ? 'Lewati semua' : 'Hapus riwayat';
     $('clear').classList.toggle('hidden', mode === 'pending' ? !queue.items.size : !logs.length);
     const nextScope = JSON.stringify([state.bindingId, state.workspaceId, state.provider, state.conversationId, state.path]);
-    const queueKey = [...queue.items.values()].map(item => [item.call.id, item.call.args, item.state, item.error || '', item.deliveryPhase || '', Boolean(item.confirmed), Boolean(item.undone), Boolean(item.inserting), Boolean(item.sendDispatched), Boolean(item.pendingDraft), Boolean(item.preview), Boolean(item.result), Boolean(item.result?.ok), item.result?.error || '']);
+    const queueKey = [...queue.items.values()].map(item => [item.call.id, argsKey(item.call.args), item.state, item.error || '', item.deliveryPhase || '', item.fileAttached || '', item.formatted?.length || 0, Boolean(item.confirmed), Boolean(item.undone), Boolean(item.inserting), Boolean(item.sendDispatched), Boolean(item.pendingDraft), Boolean(item.preview), Boolean(item.result), Boolean(item.result?.ok), item.result?.error || '']);
     const logsKey = `${logs.length}:${logs[0]?.call?.id || ''}:${logs.map(l => l.undone ? 1 : 0).join('')}`;
     const nextBodyKey = JSON.stringify([nextScope, Boolean(state.bound), mode, diagnosticsOpen && !state.bound ? diagText : diagnosticsOpen, p, Boolean(state.allowGitWrite), auto.paused, auto.pauseKind, auto.reason || '', auto.waiting?.kind || '', auto.waiting?.reason || '', queueKey, logsKey]);
     if (nextBodyKey === lastBodyKey) {
@@ -246,6 +257,8 @@ input { accent-color:var(--accent); }
         const delivered = item.state === 'IN_DRAFT', completed = Boolean(item.result);
         const card = el('article', undefined, `card ${failed ? 'error' : delivered ? 'in-draft' : completed ? 'ready' : ''}`);
         card.dataset.entry = `pending:${item.call.id}`;
+        const inlineLimit = ZT.INLINE_RESULT_LIMIT || 2500;
+        const overInline = Boolean(item.result && !item.syncProgress && (item.formatted?.length || 0) > inlineLimit);
         const target = item.syncProgress ? `${item.syncSource ? `Dari ${item.syncSource} · ` : ''}Revisi ${item.progressCursor.revision}` : item.result?.skill?.name ? `${item.result.skill.name} · ${item.call.args.path || 'SKILL.md'}` : ZT.target(item.call);
         if (completed) {
           const symbol = el('div', failed ? '!' : '✓', 'status-icon'); symbol.setAttribute('aria-hidden', 'true'); card.append(symbol);
@@ -257,7 +270,15 @@ input { accent-color:var(--accent); }
             const hint = ZT.errorHint?.(errText);
             if (hint) card.append(el('p', `Petunjuk: ${hint}`, 'muted'));
           }
-          const delivery = item.deliveryPhase || (item.pendingDraft ? 'Hasil sudah dicoba dimasukkan. Isi draft belum terverifikasi lengkap.' : '') || (delivered ? item.sendDispatched ? 'Menunggu konfirmasi pesan terkirim. Diperiksa otomatis tanpa mengirim ulang.' : `${failed ? 'Error' : 'Hasil'} sudah masuk draft ${adapter.name}. Kirim di chat untuk melanjutkan.` : `${failed ? 'Error' : 'Hasil'} siap dimasukkan ke chat${failed ? ' agar AI dapat memperbaiki permintaannya' : ''}.`);
+          const delivery = item.deliveryPhase
+            || (item.pendingDraft ? 'Hasil sudah dicoba dimasukkan. Isi draft belum terverifikasi lengkap.' : '')
+            || (delivered
+              ? item.sendDispatched
+                ? 'Menunggu konfirmasi pesan terkirim. Diperiksa otomatis tanpa mengirim ulang.'
+                : `${failed ? 'Error' : 'Hasil'} sudah masuk draft ${adapter.name}. Kirim di chat untuk melanjutkan.`
+              : overInline
+                ? `Output ${item.formatted.length} karakter (> batas inline ${inlineLimit}). Saat dikirim dipotong inline per baris; versi utuh tersedia di Lainnya.`
+                : `${failed ? 'Error' : 'Hasil'} siap dimasukkan ke chat${failed ? ' agar AI dapat memperbaiki permintaannya' : ''}.`);
           card.append(el('p', delivery, 'delivery'));
         } else {
           const heading = el('div', undefined, 'activity-title');
@@ -312,7 +333,10 @@ input { accent-color:var(--accent); }
         if (!item.result) row.append(button('Tolak', () => actions.reject(item), 'danger', busy));
         const more = el('details'); more.append(el('summary', 'Lainnya'));
         const extra = el('div', undefined, 'row');
-        if (item.result) extra.append(button('Salin hasil', () => actions.copy(item)), button('Unduh .txt', () => actions.download(item)));
+        if (item.result) {
+          if (overInline && actions.attach) extra.append(button('Lampirkan file', () => actions.attach(item), '', busy));
+          extra.append(button('Salin hasil', () => actions.copy(item)), button('Unduh .txt', () => actions.download(item)));
+        }
         if (item.result?.ok && item.result?.undoId && !item.undone) extra.append(button('Urungkan edit', () => actions.undo(item), 'danger', busy));
         if (item.preview) extra.append(button('Unduh diff', () => actions.downloadDiff(item), '', busy));
         extra.append(button('Lewati', () => actions.skip(item), '', busy)); more.append(extra);
@@ -326,7 +350,8 @@ input { accent-color:var(--accent); }
         const summary = el('summary', `${historyStates[log.status] || log.status} · ${labels[log.call.tool] || log.call.tool} · ${log.time}${log.isAuto ? ' · otomatis' : ''}${log.undone ? ' · dikembalikan' : ''}`);
         const contentSlot = el('div');
         const row = el('div', undefined, 'row');
-        row.append(button('Masukkan ke draft', () => actions.reinsert(log), 'blue'), button('Salin hasil', () => actions.copy(log)), button('Unduh .txt', () => actions.download(log)));
+        const largeLog = (log.formatted?.length || 0) > (ZT.INLINE_RESULT_LIMIT || 2500);
+        row.append(button('Masukkan ke draft', () => actions.reinsert(log), 'blue'), ...(largeLog && actions.attach ? [button('Lampirkan file', () => actions.attach(log))] : []), button('Salin hasil', () => actions.copy(log)), button('Unduh .txt', () => actions.download(log)));
         if (log.undoId && !log.undone) row.append(button('Urungkan edit', () => actions.undo(log), 'danger'));
         const hydrate = () => {
           if (details.dataset.hydrated) return;
