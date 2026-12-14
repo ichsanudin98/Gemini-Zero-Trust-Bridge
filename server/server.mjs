@@ -11,33 +11,16 @@ import { workspace, hash, diff } from './lib/workspace.mjs';
 import { skillLibrary, defaultSkillRoots } from './lib/skills.mjs';
 import { workspaceProgress, sameCursor } from './lib/progress.mjs';
 import { commands, PROFILES, TOOLCHAINS, PROFILE_CHAINS, allowedCommands } from './lib/commands.mjs';
+import { workspaceConfig, profileForChains } from './lib/workspace-config.mjs';
+import { clip, runReadTool } from './lib/file-tools.mjs';
 
-const TOOLS = new Set(['list_files', 'read_file', 'read_files', 'search_text', 'patch_file', 'write_file', 'run_command', 'list_skills', 'read_skill', 'read_progress', 'update_progress']);
-const EDITS = new Set(['patch_file', 'write_file']);
+const TOOLS = new Set(['list_files', 'read_file', 'read_files', 'file_outline', 'search_text', 'patch_file', 'write_file', 'delete_file', 'move_file', 'run_command', 'list_skills', 'read_skill', 'read_progress', 'update_progress']);
+const EDITS = new Set(['patch_file', 'write_file', 'delete_file', 'move_file']);
 const PROVIDERS = new Set(['gemini', 'chatgpt', 'claude']);
 const MAX_BODY = 2 * 1024 * 1024;
-const clip = (text) => text.length <= 14000 ? text : `${text.slice(0, 4200)}\n... [OUTPUT DIPOTONG; persempit query atau baca per baris] ...\n${text.slice(-9800)}`;
 const object = (value) => value && typeof value === 'object' && !Array.isArray(value);
-function pageBounds(args, fallback, maximum) {
-  const limit = args.limit ?? fallback, offset = args.offset ?? 0;
-  if (!Number.isInteger(limit) || limit < 1 || limit > maximum || !Number.isInteger(offset) || offset < 0 || offset > 1000) throw new Error(`limit harus 1-${maximum}, offset 0-1000 (integer). Persempit dir/query untuk hasil lebih jauh.`);
-  return { limit, offset };
-}
-function resultPage(items, bounds, scanLimited) {
-  const { offset, limit } = bounds, selected = [];
-  let length = 0;
-  for (const item of items.slice(offset, offset + limit)) {
-    if (selected.length && length + item.length + 1 > 2200) break;
-    selected.push(item); length += item.length + 1;
-  }
-  const next = items.length > offset + selected.length ? offset + selected.length : null;
-  const offsetLimited = next !== null && next > 1000;
-  const nextOffset = offsetLimited ? null : next;
-  return { output: selected.join('\n') || '(tidak ada hasil)', page: { offset, limit, nextOffset, scanLimited: scanLimited || offsetLimited },
-    warning: (scanLimited || offsetLimited) && nextOffset === null ? '\n[Batas pemindaian tercapai; persempit dir/query.]' : '' };
-}
 
-export function createBridge({ workspacePath, extensionIds, port = 43110, dockerImage = null, log = console.log, commandTimeout = 30000, skillsRoots, progressDirectory } = {}) {
+export function createBridge({ workspacePath, extensionIds, port = 43110, dockerImage = null, log = console.log, commandTimeout = 30000, skillsRoots, progressDirectory, persistConfig = true, configTtlMs } = {}) {
   const ws = workspace(workspacePath);
   const skills = skillLibrary({ workspacePath: ws.root, roots: skillsRoots });
   if (!extensionIds?.length || extensionIds.some(id => !/^[a-p]{32}$/.test(id))) throw new Error('Extension ID harus 32 karakter a-p.');
@@ -49,12 +32,20 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
   const origins = new Set(extensionIds.map(id => `chrome-extension://${id}`));
   const cli = commands(ws, dockerImage, { timeout: commandTimeout });
   const progress = workspaceProgress(ws.id, { directory: progressDirectory, owner: serverId });
-  let profile = 'strict', toolchains = [], allowGitWrite = false, readTimestamps = [], actionTimestamps = [], tail = Promise.resolve();
+  const configStore = persistConfig ? workspaceConfig(ws.id, { directory: progressDirectory, ...(configTtlMs ? { ttlMs: configTtlMs } : {}) }) : null;
+  let savedConfig = null;
+  if (configStore) {
+    try { savedConfig = configStore.load(); } catch { savedConfig = null; }
+  }
+  let profile = savedConfig?.profile || 'strict', toolchains = savedConfig ? [...savedConfig.toolchains] : [], allowGitWrite = Boolean(savedConfig?.allowGitWrite);
+  let restoredConfig = Boolean(savedConfig), configExpiresAt = savedConfig?.expiresAt || null;
+  let readTimestamps = [], actionTimestamps = [], tail = Promise.resolve();
   // Never evict execution IDs: at capacity fail closed until server restart.
-  const requests = new Map(), previews = new Map(), undos = [];
+  const requests = new Map(), previews = new Map(), activeStreams = new Map(), undos = [];
   let undoBytes = 0;
   const status = () => ({ ok: true, protocolVersion: 2, workspace: path.basename(ws.root), workspaceId: ws.id, serverId,
-    progressCursor: progress.cursor(), progress: true, skills: true, profile, toolchains: [...toolchains], allowGitWrite, allowedCommands: allowedCommands({ toolchains }), dockerMode: Boolean(dockerImage), commandTimeout });
+    progressCursor: progress.cursor(), progress: true, skills: true, profile, toolchains: [...toolchains], allowGitWrite, restoredConfig, configExpiresAt,
+    allowedCommands: allowedCommands({ toolchains }), dockerMode: Boolean(dockerImage), commandTimeout });
   const audit = (event, detail) => log(`[${new Date().toISOString()}] ${event} ${JSON.stringify(detail)}`);
   function validateCall(body) {
     if (!TOOLS.has(body.tool) || !object(body.args)) throw new Error('Tool atau args tidak valid.');
@@ -62,7 +53,8 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
     const c = body.context;
     if (!PROVIDERS.has(c.provider) || typeof c.conversationId !== 'string' || !c.conversationId || c.conversationId.length > 300
       || typeof c.requestId !== 'string' || !/^[\w.-]{1,120}$/.test(c.requestId)) throw new Error('Identitas percakapan/permintaan tidak valid.');
-    if (['read_file', 'patch_file', 'write_file'].includes(body.tool) && (typeof body.args.filePath !== 'string' || !body.args.filePath)) throw new Error('filePath wajib diisi.');
+    if (['read_file', 'file_outline', 'patch_file', 'write_file', 'delete_file', 'move_file'].includes(body.tool) && (typeof body.args.filePath !== 'string' || !body.args.filePath)) throw new Error('filePath wajib diisi.');
+    if (body.tool === 'move_file' && (typeof body.args.targetPath !== 'string' || !body.args.targetPath)) throw new Error('targetPath wajib diisi.');
     return c;
   }
   function preview(body) {
@@ -73,11 +65,15 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
     const plan = ws.edit(body.tool, body.args);
     const approvalId = crypto.randomUUID();
     previews.set(approvalId, { fingerprint: hash(JSON.stringify({ tool: body.tool, args: body.args, context })), plan, expires: Date.now() + 5 * 60000 });
-    return { ok: true, approvalId, baseHash: plan.baseHash, newHash: plan.newHash,
-      diff: diff(plan.before, plan.after, body.args.filePath), expiresInSeconds: 300 };
+    let diffText;
+    if (body.tool === 'delete_file') diffText = diff(plan.before, '', body.args.filePath);
+    else if (body.tool === 'move_file') diffText = `rename from ${body.args.filePath}\nrename to ${body.args.targetPath}${plan.destBaseHash !== 'missing' ? `\n${diff(plan.destBefore, plan.after, body.args.targetPath)}` : ''}`;
+    else diffText = diff(plan.before, plan.after, body.args.filePath);
+    return { ok: true, approvalId, baseHash: plan.baseHash, newHash: plan.newHash, diff: diffText, expiresInSeconds: 300 };
   }
   async function execute(body) {
     const context = validateCall(body);
+    if (body.isAuto && body.tool === 'delete_file') throw new Error('delete_file memerlukan persetujuan manual.');
     if (body.isAuto && body.tool === 'run_command' && ZT.commandKind(body) === 'manual') throw new Error('Perintah ini memerlukan persetujuan manual.');
     const requestKey = `${context.provider}:${context.conversationId}:${context.requestId}`;
     const fingerprint = hash(JSON.stringify({ tool: body.tool, args: body.args }));
@@ -120,128 +116,51 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
             output = result.output; extra = { ...result }; delete extra.output;
             break;
           }
-          case 'list_files': {
-            const depth = Math.min(Math.max(Math.floor(Number(args.depth)) || 2, 1), 4);
-            const bounds = pageBounds(args, 50, 250);
-            const entries = ws.walk(args.dir || '.', { depth, limit: bounds.offset + bounds.limit + 1 });
-            const page = resultPage(entries.map(e => e.relative + (e.directory ? '/' : '')), bounds, entries.scanLimited);
-            output = page.output + page.warning; extra.page = page.page;
-            break;
-          }
+          case 'list_files':
           case 'read_file':
-          case 'read_files': {
-            const readSingleFile = item => {
-              if (!object(item) || typeof item.filePath !== 'string' || !item.filePath) throw new Error('filePath wajib diisi.');
-              const target = ws.resolve(item.filePath), text = ws.read(target, 512 * 1024), lines = text.split(/\r?\n/);
-              const start = Math.max(1, Math.floor(Number(item.startLine)) || 1);
-              const requestedEnd = Math.floor(Number(item.endLine)) || (start + 99);
-              const maxEnd = Math.min(lines.length, start + 199, Math.max(start, requestedEnd));
-              if (item.numbered !== undefined && typeof item.numbered !== 'boolean') throw new Error('numbered harus boolean.');
-              const fileHash = hash(text);
-              if (item.knownHash !== undefined && (typeof item.knownHash !== 'string' || !/^[a-f0-9]{64}$/.test(item.knownHash))) throw new Error('knownHash harus SHA256 dari hasil baca sebelumnya.');
-              if (item.knownHash === fileHash) {
-                return { fileHash, unchanged: true, output: `[${item.filePath} SHA256:${fileHash}]\nTidak berubah. Gunakan isi yang sudah tersedia dalam konteks. Untuk bagian yang belum dibaca, baca tanpa knownHash.` };
-              }
-              const formattedLines = [];
-              let used = 0;
-              for (let idx = start - 1; idx < maxEnd; idx++) {
-                const formattedLine = item.numbered ? `${idx + 1}: ${lines[idx]}` : lines[idx];
-                const addLen = (formattedLines.length ? 1 : 0) + formattedLine.length;
-                if (formattedLines.length && used + addLen > 2150) break;
-                formattedLines.push(formattedLine);
-                used += addLen;
-              }
-              const actualEnd = Math.min(lines.length, start + Math.max(formattedLines.length, 1) - 1);
-              return {
-                fileHash,
-                unchanged: false,
-                output: `[${item.filePath}:${start}-${actualEnd}/${lines.length} SHA256:${fileHash}]\n`
-                  + formattedLines.join('\n')
-                  + (actualEnd < lines.length ? `\n[next startLine=${actualEnd + 1}]` : ''),
-              };
-            };
-            if (body.tool === 'read_file') {
-              const single = readSingleFile(args);
-              output = single.output;
-              extra.fileHash = single.fileHash;
-              if (single.unchanged) extra.unchanged = true;
-              break;
-            }
-            if (!Array.isArray(args.files) || args.files.length < 1 || args.files.length > 10) {
-              throw new Error('files harus array 1-10 item.');
-            }
-            const parts = [], fileHashes = {};
-            let totalLen = 0, nextIndex = null;
-            for (const [index, item] of args.files.entries()) {
-              const single = readSingleFile(item);
-              const sep = parts.length ? 2 : 0;
-              if (parts.length && totalLen + sep + single.output.length > 2300) {
-                nextIndex = index;
-                break;
-              }
-              parts.push(single.output);
-              totalLen += sep + single.output.length;
-              fileHashes[item.filePath] = single.fileHash;
-            }
-            extra.fileHashes = fileHashes;
-            if (nextIndex !== null) extra.nextIndex = nextIndex;
-            output = parts.join('\n\n') + (nextIndex !== null ? `\n\n[nextIndex=${nextIndex}]` : '');
+          case 'read_files':
+          case 'search_text':
+          case 'file_outline': {
+            const readRes = runReadTool(ws, body.tool, args);
+            output = readRes.output;
+            Object.assign(extra, readRes.extra);
             break;
           }
-          case 'search_text': {
-            if (typeof args.query !== 'string' || args.query.length < 2) throw new Error('Query minimal dua karakter.');
-            if (args.caseSensitive !== undefined && typeof args.caseSensitive !== 'boolean') throw new Error('caseSensitive harus boolean.');
-            let exts = null;
-            if (args.extensions !== undefined) {
-              if (!Array.isArray(args.extensions) || args.extensions.length < 1 || args.extensions.length > 20
-                || args.extensions.some(e => typeof e !== 'string' || !/^\.?[a-zA-Z0-9_-]{1,20}$/.test(e))) {
-                throw new Error('extensions harus array 1-20 ekstensi file yang valid.');
-              }
-              exts = new Set(args.extensions.map(e => (e.startsWith('.') ? e : `.${e}`).toLowerCase()));
-            }
-            const bounds = pageBounds(args, 20, 100), targetCount = bounds.offset + bounds.limit + 1;
-            const results = [], query = args.caseSensitive ? args.query : args.query.toLowerCase();
-            const entries = ws.walk(args.dir || '.', { depth: 30, limit: 10000 });
-            for (const entry of entries) {
-              if (entry.directory) continue;
-              if (exts && !exts.has(path.extname(entry.relative).toLowerCase())) continue;
-              let text;
-              try { text = ws.read(entry.full, 256 * 1024); } catch { continue; }
-              const haystack = args.caseSensitive ? text : text.toLowerCase();
-              if (!haystack.includes(query)) continue;
-              const lines = text.split(/\r?\n/), needles = args.caseSensitive ? lines : haystack.split(/\r?\n/);
-              for (let i = 0; i < lines.length; i++) {
-                if (needles[i].includes(query)) {
-                  const trimmed = lines[i].trim();
-                  results.push(`${entry.relative}:${i + 1}: ${trimmed.slice(0, 220)}${trimmed.length > 220 ? '…' : ''}`);
-                  if (results.length >= targetCount) break;
-                }
-              }
-              if (results.length >= targetCount) break;
-            }
-            const page = resultPage(results, bounds, entries.scanLimited || entries.length === 10000);
-            output = page.output + page.warning; extra.page = page.page;
-            break;
-          }
-          case 'patch_file': case 'write_file': {
+          case 'patch_file': case 'write_file': case 'delete_file': case 'move_file': {
             const approved = previews.get(body.approvalId);
             if (!approved || approved.expires < Date.now() || approved.fingerprint !== hash(JSON.stringify({ tool: body.tool, args, context }))) throw new Error('Preview tidak cocok/kedaluwarsa. Buat preview baru dengan ID permintaan baru.');
             previews.delete(body.approvalId);
-            progress.record(context, { tool: body.tool, target: args.filePath.slice(0, 300), status: 'running', requestId: context.requestId }); tracked = true;
+            const targetSummary = body.tool === 'move_file' ? `${args.filePath} -> ${args.targetPath}` : args.filePath;
+            progress.record(context, { tool: body.tool, target: targetSummary.slice(0, 300), status: 'running', requestId: context.requestId }); tracked = true;
             ws.apply(approved.plan);
             const undoId = crypto.randomUUID();
-            const entry = { undoId, filePath: args.filePath, target: approved.plan.target, before: approved.plan.before,
-              baseHash: approved.plan.baseHash, newHash: approved.plan.newHash, bytes: Buffer.byteLength(approved.plan.before) };
+            const entry = {
+              undoId, op: approved.plan.op, filePath: args.filePath, targetPath: args.targetPath,
+              target: approved.plan.target, before: approved.plan.before,
+              baseHash: approved.plan.baseHash, newHash: approved.plan.newHash,
+              destBaseHash: approved.plan.destBaseHash, destBefore: approved.plan.destBefore,
+              bytes: Buffer.byteLength(approved.plan.before) + Buffer.byteLength(approved.plan.destBefore || ''),
+            };
             undos.push(entry); undoBytes += entry.bytes;
             while (undos.length > 25 || (undos.length > 1 && undoBytes > 5 * 1024 * 1024)) { undoBytes -= undos.shift().bytes; }
             extra.fileHash = approved.plan.newHash; extra.undoId = undoId;
-            output = `Berhasil ${body.tool}: ${args.filePath}\nSHA256: ${extra.fileHash}`;
+            if (body.tool === 'delete_file') output = `Berhasil delete_file: ${args.filePath}`;
+            else if (body.tool === 'move_file') output = `Berhasil move_file: ${args.filePath} -> ${args.targetPath}\nSHA256: ${extra.fileHash}`;
+            else output = `Berhasil ${body.tool}: ${args.filePath}\nSHA256: ${extra.fileHash}`;
             break;
           }
           case 'run_command': {
             if (typeof args.command !== 'string') throw new Error('command wajib diisi.');
             if (mutating) { progress.record(context, { tool: body.tool, target: [args.command, ...(args.args || [])].join(' ').slice(0, 300), status: 'running', requestId: context.requestId }); tracked = true; }
-            const result = await cli.execute(args.command, args.args || [], { profile, toolchains, allowGitWrite });
+            activeStreams.set(requestKey, '');
+            let result;
+            try {
+              result = await cli.execute(args.command, args.args || [], { profile, toolchains, allowGitWrite }, {
+                onOutput: chunkText => activeStreams.set(requestKey, chunkText),
+              });
+            } finally {
+              activeStreams.delete(requestKey);
+            }
             if (tracked) { extra.progressCursor = progress.finish(context, context.requestId, { status: result.code === 0 ? 'ok' : 'error', exitCode: result.code }); tracked = false; }
             extra.exitCode = result.code;
             output = `Exit code: ${result.code}\n${ZT.redactText(result.output || '(tanpa output)')}`;
@@ -271,7 +190,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     res.end(JSON.stringify(body));
   }
-  const READ_ROUTES = new Set(['/health', '/progress', '/skills', '/result', '/diagnostics/delivery', '/handoff-context']);
+  const READ_ROUTES = new Set(['/health', '/progress', '/skills', '/result', '/command-output', '/diagnostics/delivery', '/handoff-context']);
   const server = http.createServer(async (req, res) => {
     try {
       if (req.headers.host !== `127.0.0.1:${server.address()?.port}` || !origins.has(req.headers.origin)) return send(res, 403, { ok: false, error: 'Host/Origin ditolak.' });
@@ -318,15 +237,30 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
       }
       if (req.url === '/skills') return send(res, 200, { ok: true, ...skills.list(body) });
       if (req.url === '/health') return send(res, 200, status());
+      if (req.url === '/command-output') {
+        const c = validateCall({ ...body, tool: 'run_command', args: {} });
+        const key = `${c.provider}:${c.conversationId}:${c.requestId}`;
+        const running = activeStreams.has(key);
+        const raw = running ? activeStreams.get(key) : '';
+        const redacted = raw ? ZT.redactText(raw) : '';
+        return send(res, 200, { ok: true, running, output: redacted.slice(-2000) });
+      }
       if (req.url === '/config') {
         if ((body.profile !== undefined && (typeof body.profile !== 'string' || !Object.hasOwn(PROFILES, body.profile))) || (body.allowGitWrite !== undefined && typeof body.allowGitWrite !== 'boolean')) return send(res, 400, { ok: false, error: 'Konfigurasi tidak valid.' });
         if (body.toolchains !== undefined && (!Array.isArray(body.toolchains) || body.toolchains.length > 4
           || body.toolchains.some(name => typeof name !== 'string' || !Object.hasOwn(TOOLCHAINS, name)) || body.profile !== undefined)) return send(res, 400, { ok: false, error: 'Toolchain tidak valid. Pilih Node.js, Python, Go, atau Gradle.' });
+        let nextToolchains = toolchains, nextProfile = profile;
         if (body.toolchains !== undefined) {
-          toolchains = [...new Set(body.toolchains)];
-          profile = Object.keys(PROFILE_CHAINS).find(key => JSON.stringify(PROFILE_CHAINS[key]) === JSON.stringify(toolchains)) || 'custom';
-        } else if (body.profile !== undefined) { profile = body.profile; toolchains = [...PROFILE_CHAINS[profile]]; }
-        allowGitWrite = body.allowGitWrite ?? allowGitWrite;
+          nextToolchains = [...new Set(body.toolchains)];
+          nextProfile = profileForChains(nextToolchains);
+        } else if (body.profile !== undefined) {
+          nextProfile = body.profile;
+          nextToolchains = [...PROFILE_CHAINS[nextProfile]];
+        }
+        const nextAllowGitWrite = body.allowGitWrite ?? allowGitWrite;
+        const nextExpiresAt = configStore ? configStore.save({ toolchains: nextToolchains, allowGitWrite: nextAllowGitWrite }) : null;
+        toolchains = nextToolchains; profile = nextProfile; allowGitWrite = nextAllowGitWrite;
+        restoredConfig = false; configExpiresAt = nextExpiresAt;
         audit('CONFIG', { profile, toolchains, allowGitWrite });
         return send(res, 200, status());
       }
@@ -344,7 +278,8 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
             undos.splice(idx, 1); undoBytes -= entry.bytes;
             const progressCursor = progress.finish(context, context.requestId, { status: 'ok', fileHash: entry.baseHash });
             audit('UNDO_OK', { filePath: entry.filePath, undoId: entry.undoId });
-            return { ok: true, filePath: entry.filePath, fileHash: entry.baseHash, deleted: entry.baseHash === 'missing', progressCursor };
+            return { ok: true, op: entry.op, filePath: entry.filePath, targetPath: entry.targetPath, fileHash: entry.baseHash,
+              deleted: entry.baseHash === 'missing', restored: entry.op === 'delete', progressCursor };
           } catch (err) {
             try { progress.finish(context, context.requestId, { status: 'error' }); } catch { /* ignore */ }
             audit('UNDO_FAIL', { filePath: entry.filePath, undoId: entry.undoId, error: err.message });
@@ -390,15 +325,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       extraSkills.push(path.resolve(dir.replace(/^~(?=$|[/\\])/, os.homedir())));
     }
     const commandTimeout = Number(get('--command-timeout', '30000'));
+    const persistConfig = !process.argv.includes('--no-persist-config');
     bridge = createBridge({ workspacePath, extensionIds: ids.split(',').map(x => x.trim()).filter(Boolean),
-      port: Number(get('--port', '43110')), dockerImage: get('--docker'), commandTimeout,
+      port: Number(get('--port', '43110')), dockerImage: get('--docker'), commandTimeout, persistConfig,
       skillsRoots: extraSkills.length ? [...defaultSkillRoots(workspacePath), ...extraSkills] : undefined });
     await bridge.preflight();
     const address = await bridge.listen();
     let stopping = false;
     const stop = async () => { if (stopping) return; stopping = true; await bridge.close(); };
     process.once('SIGTERM', stop); process.once('SIGINT', stop);
-    console.log(`\nZERO TRUST BRIDGE v2 AKTIF\n  Bind       : http://127.0.0.1:${address.port}\n  Workspace  : ${fs.realpathSync(root.replace(/^~(?=$|[/\\])/, os.homedir()))}\n  Default    : strict | git READ-ONLY\n  Timeout    : ${commandTimeout} ms\n  Docker     : ${get('--docker') || 'OFF (build tools execute trusted project code on host)'}\n  Token      : ${bridge.token}\n  Koneksi    : ztbridge:v1:${address.port}:${bridge.token}\n`);
+    const st = bridge.status();
+    const accessLine = st.restoredConfig
+      ? `Dipulihkan (${st.toolchains.join(', ') || 'tanpa toolchain'} | git ${st.allowGitWrite ? 'WRITE' : 'READ-ONLY'})`
+      : 'strict | git READ-ONLY';
+    console.log(`\nZERO TRUST BRIDGE v2 AKTIF\n  Bind       : http://127.0.0.1:${address.port}\n  Workspace  : ${fs.realpathSync(root.replace(/^~(?=$|[/\\])/, os.homedir()))}\n  Default    : ${accessLine}\n  Timeout    : ${commandTimeout} ms\n  Docker     : ${get('--docker') || 'OFF (build tools execute trusted project code on host)'}\n  Token      : ${bridge.token}\n  Koneksi    : ztbridge:v1:${address.port}:${bridge.token}\n`);
   } catch (err) {
     if (bridge) await bridge.close().catch(() => {});
     const msg = err.code === 'EADDRINUSE'

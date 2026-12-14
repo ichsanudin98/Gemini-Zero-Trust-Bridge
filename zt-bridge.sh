@@ -561,6 +561,8 @@ case "${1:-}" in
   status|token) show_status_and_token "${2:-}"; exit $? ;;
   logs)    view_logs "${2:-}"; exit $? ;;
   config)  configure_settings; exit $? ;;
+  install-native-host) load_config; exec node "$SCRIPT_DIR/server/native-host.mjs" --install --ext-id "${2:-$EXT_IDS}" ;;
+  mcp)     shift; exec node "$SCRIPT_DIR/server/mcp.mjs" "$@" ;;
 esac
 
 # --- Menu Interaktif Multi-Workspace ---

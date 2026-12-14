@@ -20,7 +20,7 @@ export function processEnv() {
     ['GIT_TERMINAL_PROMPT', '0'], ['GIT_CONFIG_NOSYSTEM', '1'], ['GIT_CONFIG_GLOBAL', '/dev/null']]);
 }
 
-export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChild } = {}) {
+export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChild, onChunk } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { cwd, shell: false, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     onChild?.(child);
@@ -33,7 +33,10 @@ export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChi
     const collect = (chunk) => {
       size += chunk.length;
       if (size > 512 * 1024) stop('Output perintah melebihi 512 KB.');
-      else output.push(chunk);
+      else {
+        output.push(chunk);
+        if (onChunk) onChunk(chunk.toString('utf8'));
+      }
     };
     child.stdout.on('data', collect); child.stderr.on('data', collect);
     child.once('error', err => {
@@ -136,13 +139,13 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
       if (!value.startsWith('-') && (value.includes('/') || value.startsWith('.'))) ws.resolve(value, { write: true });
     }
   }
-  async function execute(command, args, policy) {
+  async function execute(command, args, policy, { onOutput } = {}) {
     const allowed = allowedCommands(policy);
     if (!allowed.includes(command)) {
       const safeCmd = String(command).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40);
       if (['touch', 'mkdir'].includes(command)) throw new Error(`Perintah "${safeCmd}" tidak tersedia di bridge. Gunakan write_file (dengan "expectedHash": "missing") untuk membuat file baru beserta folder induknya.`);
       if (['cat', 'head', 'tail', 'sed', 'awk', 'grep', 'rg', 'find'].includes(command)) throw new Error(`Perintah "${safeCmd}" tidak tersedia di bridge. Gunakan read_file, read_files, search_text, atau list_files.`);
-      if (Object.values(TOOLCHAINS).flat().includes(command)) throw new Error(`Toolchain "${safeCmd}" belum diaktifkan pada workspace. Minta user mengaktifkannya di popup → Akses perintah.`);
+      if (Object.values(TOOLCHAINS).flat().includes(command)) throw new Error(`Toolchain "${safeCmd}" belum diaktifkan pada workspace. Minta user mengaktifkannya di popup → Akses perintah (izin toolchain).`);
       throw new Error(`Perintah "${safeCmd}" tidak ada di allowlist bridge (${allowed.join(', ')}). Gunakan tool file bridge atau toolchain yang diizinkan.`);
     }
     if (!Array.isArray(args) || args.length > 200 || args.some(x => typeof x !== 'string' || x.includes('\0'))) throw new Error('args harus array string (maksimum 200).');
@@ -173,15 +176,23 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
       }
       if (command === './gradlew') bin = dockerImage ? './gradlew' : ws.resolve('gradlew');
     }
+    let tailBuffer = '';
+    const streamOpts = onOutput ? {
+      onChunk: text => {
+        tailBuffer += text;
+        if (tailBuffer.length > 4096) tailBuffer = tailBuffer.slice(-4096);
+        onOutput(tailBuffer);
+      },
+    } : {};
     if (dockerImage) {
       const container = `zt-${crypto.randomUUID()}`;
       containers.add(container);
       const dockerArgs = ['run', '--name', container, '--rm', '--network=none', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--memory=512m', '--cpus=1', '--pids-limit=128',
         '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`, '-e', 'HOME=/tmp', '-v', `${ws.root}:/workspace:rw`, '-w', '/workspace', dockerImage, bin, ...prepared];
-      try { return await launch('docker', dockerArgs); }
+      try { return await launch('docker', dockerArgs, streamOpts); }
       finally { await run('docker', ['rm', '-f', container], { cwd: ws.root, timeout: 5000 }).catch(() => {}); containers.delete(container); }
     }
-    return launch(bin, prepared);
+    return launch(bin, prepared, streamOpts);
   }
   async function dirtyFiles() {
     try {

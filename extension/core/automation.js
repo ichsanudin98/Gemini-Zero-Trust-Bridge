@@ -16,6 +16,7 @@ ZT.autoEligible = (incoming, policy, state = {}) => {
   const call = typeof incoming === 'string' ? { tool: incoming } : incoming;
   if (ZT.readTools.has(call?.tool)) return Boolean(policy.autoRead);
   if (call?.tool === 'update_progress') return Boolean(policy.autoEdit);
+  if (call?.tool === 'delete_file') return false;
   if (ZT.editTools.has(call?.tool)) return Boolean(policy.autoEdit);
   if (call?.tool !== 'run_command') return false;
   const kind = ZT.commandKind(call);

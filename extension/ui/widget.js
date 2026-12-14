@@ -169,7 +169,7 @@ input { accent-color:var(--accent); }
     const btn = el('button', text, cls); btn.disabled = disabled;
     btn.addEventListener('click', event => { if (event.isTrusted) Promise.resolve(fn()).catch(err => notice(err.message)); }); return btn;
   };
-  const labels = { read_progress: 'Baca progres', update_progress: 'Simpan progres', workspace_sync: 'Sinkronisasi konteks', list_skills: 'Cari skill lokal', read_skill: 'Baca skill', list_files: 'Daftar file', read_file: 'Baca file', read_files: 'Baca beberapa file', search_text: 'Cari teks', patch_file: 'Ubah file', write_file: 'Tulis file', run_command: 'Jalankan perintah' };
+  const labels = { read_progress: 'Baca progres', update_progress: 'Simpan progres', workspace_sync: 'Sinkronisasi konteks', list_skills: 'Cari skill lokal', read_skill: 'Baca skill', list_files: 'Daftar file', read_file: 'Baca file', read_files: 'Baca beberapa file', file_outline: 'Outline file', search_text: 'Cari teks', patch_file: 'Ubah file', write_file: 'Tulis file', delete_file: 'Hapus file', move_file: 'Pindah file', run_command: 'Jalankan perintah' };
   const states = { PENDING: 'Perlu persetujuan', PREVIEWING: 'Menyiapkan diff…', RUNNING: 'Menjalankan…', READY: 'Hasil siap', IN_DRAFT: 'Di draft', ERROR: 'Perlu diperiksa' };
   const historyStates = { STALE: 'Dibatalkan · konteks berubah', SENT: 'Terkirim', SKIPPED: 'Dilewati', REJECTED: 'Ditolak', ERROR: 'Gagal', OK: 'Selesai' };
   function renderDiff(diff) {
@@ -207,7 +207,8 @@ input { accent-color:var(--accent); }
     let diagText = '';
     if (diagnosticsOpen || !state.bound) {
       const diag = typeof diagnostics === 'function' ? diagnostics() : diagnostics;
-      diagText = `Provider: ${diag.provider} | Build: ${diag.build || 'unknown'} | Editor: ${diag.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diag.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diag.responses}${Number.isFinite(diag.scanMs) ? ` | Scan: ${diag.scanMs} ms` : ''} | Generating: ${diag.generating ? 'ya' : 'tidak'} | Draft: ${diag.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diag.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diag.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
+      const selectorStatus = diag.selectorIssues?.length ? `PERINGATAN (${diag.selectorIssues.join(', ')})` : 'OK';
+      diagText = `Provider: ${diag.provider} | Build: ${diag.build || 'unknown'} | Selector: ${selectorStatus} | Editor: ${diag.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diag.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diag.responses}${Number.isFinite(diag.scanMs) ? ` | Scan: ${diag.scanMs} ms` : ''} | Generating: ${diag.generating ? 'ya' : 'tidak'} | Draft: ${diag.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diag.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diag.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
       $('diagPanel').textContent = diagText;
     }
     tabLabel('pending', 'Aktivitas', queue.items.size); tabLabel('logs', 'Riwayat', logs.length);
@@ -224,6 +225,15 @@ input { accent-color:var(--accent); }
         if (item && ['RUNNING', 'PREVIEWING'].includes(item.state)) {
           const elapsed = item.startedAt ? Math.floor((Date.now() - item.startedAt) / 1000) : 0;
           badge.textContent = `${states[item.state] || item.state}${elapsed >= 1 ? ` (${elapsed} dtk)` : ''}`;
+        }
+      }
+      for (const pre of $('body').querySelectorAll('pre[data-live-for]')) {
+        const item = queue.items.get(pre.dataset.liveFor);
+        if (item && item.state === 'RUNNING' && item.liveOutput) {
+          pre.hidden = false;
+          if (pre.textContent !== item.liveOutput) { pre.textContent = item.liveOutput; pre.scrollTop = pre.scrollHeight; }
+        } else {
+          pre.hidden = true;
         }
       }
       return;
@@ -292,6 +302,12 @@ input { accent-color:var(--accent); }
             const kind = ZT.commandKind(item.call);
             const reason = kind === 'manual' ? 'Perintah ini membutuhkan persetujuan, meskipun otomatisasi aktif.' : ['task', 'git-local'].includes(kind) && !p.autoTasks ? 'Perintah rutin. Aktifkan Baca + edit atau opsi perintah rutin di popup agar berjalan otomatis.' : kind === 'git-local' && !state.allowGitWrite ? 'Izinkan perubahan Git lokal pada Akses perintah agar add/commit dapat otomatis.' : kind === 'task' && !ZT.autoEligible(item.call, p, state) ? 'Toolchain perintah ini belum diizinkan pada workspace.' : '';
             if (reason) card.append(el('p', reason, 'muted'));
+            if (item.state === 'RUNNING') {
+              const live = el('pre', item.liveOutput || '');
+              live.dataset.liveFor = item.call.id;
+              live.hidden = !item.liveOutput;
+              card.append(live);
+            }
           }
           if (item.error) {
             card.append(el('p', item.error, 'error-reason'));
@@ -322,12 +338,14 @@ input { accent-color:var(--accent); }
           if (edit && !item.preview) row.append(button('Lihat perubahan', () => actions.prepare(item), 'blue', busy || !state.bound));
           else {
             const risky = item.call.tool === 'run_command' && item.call.args.command === 'git' && ['commit', 'rm'].includes(item.call.args.args?.[0]);
+            const isDelete = item.call.tool === 'delete_file';
             if (risky) {
               const label = el('label', undefined, 'confirm'), cb = el('input'); cb.type = 'checkbox'; cb.checked = Boolean(item.confirmed);
               cb.addEventListener('change', event => { if (event.isTrusted) { item.confirmed = cb.checked; actions.refresh(); } });
               label.append(cb, document.createTextNode(' Saya sudah memeriksa dan menyetujui aksi Git ini')); card.append(label);
             }
-            row.append(button(busy ? 'Memproses…' : queuedAuto && !auto.paused ? 'Menunggu otomatis…' : edit ? 'Terapkan perubahan' : 'Jalankan', () => actions.run(item), risky ? 'danger' : 'primary', busy || (queuedAuto && !auto.paused) || !state.bound || (risky && !item.confirmed)));
+            const actionLabel = busy ? 'Memproses…' : queuedAuto && !auto.paused ? 'Menunggu otomatis…' : isDelete ? 'Hapus file' : edit ? 'Terapkan perubahan' : 'Jalankan';
+            row.append(button(actionLabel, () => actions.run(item), risky || isDelete ? 'danger' : 'primary', busy || (queuedAuto && !auto.paused) || !state.bound || (risky && !item.confirmed)));
           }
         }
         if (!item.result) row.append(button('Tolak', () => actions.reject(item), 'danger', busy));

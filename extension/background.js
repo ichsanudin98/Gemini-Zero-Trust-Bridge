@@ -2,9 +2,23 @@ importScripts('providers/registry.js', 'core/protocol.js', 'core/command-policy.
 chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => {});
 
 const STORE = 'bridgeV2';
+const HISTORY_STORE = 'bridgeHistoryV1';
+const NATIVE_HOST = 'com.zerotrustbridge.host';
 let storeTail = Promise.resolve();
 const emptyStore = () => ({ sessions: {}, bindings: {}, histories: {}, budgets: {} });
 async function getStore() { return (await chrome.storage.session.get(STORE))[STORE] || emptyStore(); }
+async function getLocalHistories() {
+  if (!chrome.storage?.local) return {};
+  try { return (await chrome.storage.local.get(HISTORY_STORE))[HISTORY_STORE] || {}; }
+  catch { return {}; }
+}
+async function saveLocalHistories(histories) {
+  if (!chrome.storage?.local) return;
+  try {
+    const entries = Object.entries(histories || {}).sort((a, b) => (b[1]?.updated || 0) - (a[1]?.updated || 0)).slice(0, 8);
+    await chrome.storage.local.set({ [HISTORY_STORE]: Object.fromEntries(entries) });
+  } catch { /* Local storage optional in session-only tests. */ }
+}
 function updateStore(change) {
   const result = storeTail.then(async () => {
     const store = await getStore();
@@ -40,7 +54,7 @@ function conversation(sender, url) {
 function stateFor(store, sender, url) {
   const conv = conversation(sender, url), binding = store.bindings[String(sender.tab.id)], s = binding && store.sessions[binding.port];
   return { ...conv, bound: Boolean(s), ...(s ? { port: s.port, workspace: s.workspace, workspaceId: s.workspaceId, serverId: s.serverId,
-    progress: Boolean(s.progress), skills: Boolean(s.skills), profile: s.profile, toolchains: s.toolchains, allowGitWrite: s.allowGitWrite, dockerMode: s.dockerMode, bindingId: binding.id } : {}),
+    progress: Boolean(s.progress), skills: Boolean(s.skills), profile: s.profile, toolchains: s.toolchains, allowGitWrite: s.allowGitWrite, restoredConfig: Boolean(s.restoredConfig), dockerMode: s.dockerMode, bindingId: binding.id } : {}),
     autoPolicy: binding?.policy || ZT.defaultPolicy(), policyRevision: binding?.policyRevision || null };
 }
 function scope(context) { return `${context.workspaceId}:${context.provider}:${context.conversationId}`; }
@@ -62,6 +76,23 @@ async function notifyAll() {
   const tabs = await chrome.tabs.query({ url: ZT.providerInfo.map(p => `${p.origin}/*`) });
   await Promise.all(tabs.map(t => notifyTab(t.id)));
 }
+async function connectSession(rawPort, rawToken, bindTabId) {
+  const port = Number(rawPort), token = String(rawToken || '').trim();
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(token)) throw new Error('Port atau token tidak valid.');
+  if (bindTabId) { const tab = await chrome.tabs.get(Number(bindTabId)); if (!ZT.providerFor(tab.url)) throw new Error('Tab bukan provider yang didukung.'); }
+  const session = { port, token }, health = await callServer(session, '/health');
+  if (!health.ok || health.protocolVersion !== 2) throw new Error(health.error || 'Server harus versi 2. Restart server yang telah diperbarui.');
+  await updateStore(store => {
+    // A new token/server instance invalidates every old tab binding, including its Auto-Allow.
+    if (store.sessions[port]?.serverId !== health.serverId) {
+      for (const [id, b] of Object.entries(store.bindings)) if (b.port === port) delete store.bindings[id];
+    }
+    store.sessions[port] = { ...session, ...health, online: true };
+    if (bindTabId) store.bindings[bindTabId] = { port, id: crypto.randomUUID(), policy: ZT.defaultPolicy() };
+  });
+  await notifyAll();
+  return { ok: true, workspace: health.workspace, port };
+}
 chrome.tabs.onRemoved.addListener(tabId => updateStore(store => {
   const old = store.bindings[tabId]; delete store.bindings[tabId];
   if (old) for (const key of Object.keys(store.budgets)) if (key.startsWith(`${old.id}:`)) delete store.budgets[key];
@@ -72,7 +103,7 @@ async function handle(msg, sender) {
   const popup = sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL('popup.html');
   const content = sender.id === chrome.runtime.id && sender.frameId === 0 && sender.tab?.id && ZT.providerInfo.some(p => p.origin === sender.origin);
   if (!popup && !content) throw new Error('Pengirim tidak diizinkan.');
-  const popupTypes = new Set(['GET_POPUP_STATE', 'CONNECT_SESSION', 'BIND_TAB', 'WIPE_SESSION', 'UPDATE_CONFIG', 'UPDATE_AUTO_POLICY']);
+  const popupTypes = new Set(['GET_POPUP_STATE', 'CONNECT_SESSION', 'LAUNCH_NATIVE', 'BIND_TAB', 'WIPE_SESSION', 'UPDATE_CONFIG', 'UPDATE_AUTO_POLICY']);
   if (popupTypes.has(msg.type) && !popup) throw new Error('Pengaturan hanya dari popup ekstensi.');
   if (!popupTypes.has(msg.type) && !content) throw new Error('Pesan hanya dari tab provider.');
 
@@ -94,22 +125,27 @@ async function handle(msg, sender) {
     if (binding) try { loopStatus = await chrome.tabs.sendMessage(Number(msg.activeTabId), { type: 'GET_LOOP_STATUS' }); } catch { /* tab needs reload */ }
     return { ok: true, loopStatus, sessions, boundPort: binding?.port || null, autoPolicy: binding?.policy || ZT.defaultPolicy(), bindingId: binding?.id || null };
   }
-  if (msg.type === 'CONNECT_SESSION') {
-    const port = Number(msg.port), token = String(msg.token || '').trim();
-    if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(token)) throw new Error('Port atau token tidak valid.');
-    if (msg.bindTabId) { const tab = await chrome.tabs.get(Number(msg.bindTabId)); if (!ZT.providerFor(tab.url)) throw new Error('Tab bukan provider yang didukung.'); }
-    const session = { port, token }, health = await callServer(session, '/health');
-    if (!health.ok || health.protocolVersion !== 2) throw new Error(health.error || 'Server harus versi 2. Restart server yang telah diperbarui.');
-    await updateStore(store => {
-      // A new token/server instance invalidates every old tab binding, including its Auto-Allow.
-      if (store.sessions[port]?.serverId !== health.serverId) {
-        for (const [id, b] of Object.entries(store.bindings)) if (b.port === port) delete store.bindings[id];
+  if (msg.type === 'CONNECT_SESSION') return connectSession(msg.port, msg.token, msg.bindTabId);
+  if (msg.type === 'LAUNCH_NATIVE') {
+    if (typeof msg.workspacePath !== 'string' || !msg.workspacePath.trim()) throw new Error('Path workspace wajib diisi.');
+    if (typeof chrome.runtime?.sendNativeMessage !== 'function') throw new Error('Native messaging belum tersedia di browser ini.');
+    let launched;
+    try {
+      launched = await chrome.runtime.sendNativeMessage(NATIVE_HOST, {
+        action: 'launch',
+        workspacePath: msg.workspacePath.trim(),
+        ...(msg.port ? { port: Number(msg.port) } : {}),
+        extensionId: chrome.runtime.id,
+      });
+    } catch (err) {
+      const text = String(err?.message || err || '');
+      if (/not found|forbidden|native messaging/i.test(text)) {
+        throw new Error(`Native host belum terpasang. Jalankan di terminal repo: node server/native-host.mjs --install --ext-id ${chrome.runtime.id}`);
       }
-      store.sessions[port] = { ...session, ...health, online: true };
-      if (msg.bindTabId) store.bindings[msg.bindTabId] = { port, id: crypto.randomUUID(), policy: ZT.defaultPolicy() };
-    });
-    await notifyAll();
-    return { ok: true, workspace: health.workspace, port };
+      throw new Error(text || 'Gagal menjalankan launcher lokal.');
+    }
+    if (!launched?.ok) throw new Error(launched?.error || 'Launcher lokal gagal menyalakan server.');
+    return connectSession(launched.port, launched.token, msg.bindTabId);
   }
   if (msg.type === 'BIND_TAB') {
     const tabId = Number(msg.tabId), tab = await chrome.tabs.get(tabId);
@@ -125,15 +161,22 @@ async function handle(msg, sender) {
     await notifyTab(tabId); return { ok: true };
   }
   if (msg.type === 'WIPE_SESSION') {
+    let wipedWorkspaceId = null;
     await updateStore(store => {
       if (msg.port === 'ALL') Object.assign(store, emptyStore());
       else {
-        const workspaceId = store.sessions[msg.port]?.workspaceId;
+        wipedWorkspaceId = store.sessions[msg.port]?.workspaceId;
         delete store.sessions[msg.port];
         for (const [id, b] of Object.entries(store.bindings)) if (String(b.port) === String(msg.port)) delete store.bindings[id];
-        for (const key of Object.keys(store.histories)) if (key.startsWith(`${workspaceId}:`)) delete store.histories[key];
+        for (const key of Object.keys(store.histories)) if (key.startsWith(`${wipedWorkspaceId}:`)) delete store.histories[key];
       }
     });
+    if (msg.port === 'ALL') await saveLocalHistories({});
+    else if (wipedWorkspaceId) {
+      const local = await getLocalHistories();
+      for (const key of Object.keys(local)) if (key.startsWith(`${wipedWorkspaceId}:`)) delete local[key];
+      await saveLocalHistories(local);
+    }
     await notifyAll(); return { ok: true };
   }
   if (msg.type === 'UPDATE_CONFIG') {
@@ -210,11 +253,29 @@ async function handle(msg, sender) {
     await tabContext(sender, msg.context);
     return result;
   }
-  if (msg.type === 'GET_HISTORY') return { ok: true, history: (await getStore()).histories[scope(state)] || { seen: [], logs: [], notes: '', logEpoch: 0 } };
+  if (msg.type === 'GET_COMMAND_STREAM') {
+    if (typeof msg.requestId !== 'string' || !/^[\w.-]{1,120}$/.test(msg.requestId)) return { ok: true, running: false, output: '' };
+    try {
+      return await callServer(session, '/command-output', {
+        context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: msg.requestId },
+      });
+    } catch { return { ok: true, running: false, output: '' }; }
+  }
+  if (msg.type === 'GET_HISTORY') {
+    const store = await getStore(), key = scope(state);
+    if (store.histories[key]) return { ok: true, history: store.histories[key] };
+    const local = (await getLocalHistories())[key];
+    if (local) {
+      await updateStore(s => { s.histories[key] ||= local; });
+      return { ok: true, history: local };
+    }
+    return { ok: true, history: { seen: [], logs: [], notes: '', logEpoch: 0 } };
+  }
   if (msg.type === 'SAVE_HISTORY') {
     if (!Array.isArray(msg.seen) || !Array.isArray(msg.logs) || JSON.stringify(msg).length > 900000) throw new Error('Riwayat terlalu besar/tidak valid.');
-    const history = await updateStore(store => {
-      const key = scope(state), old = store.histories[key] || {};
+    const local = await getLocalHistories();
+    const { history, nextLocal } = await updateStore(store => {
+      const key = scope(state), old = store.histories[key] || local[key] || {};
       const seen = new Map([...(old.seen || []), ...msg.seen]);
       const logEpoch = (old.logEpoch || 0) + (msg.clearLogs ? 1 : 0);
       const currentEpoch = msg.logEpoch === undefined || msg.logEpoch === (old.logEpoch || 0);
@@ -229,8 +290,10 @@ async function handle(msg, sender) {
       while (JSON.stringify(store.histories[key]).length > 350000 && store.histories[key].logs.length) store.histories[key].logs.pop();
       const entries = Object.entries(store.histories).sort((a, b) => b[1].updated - a[1].updated);
       for (const [id] of entries.slice(8)) delete store.histories[id];
-      return store.histories[key];
+      const combinedLocal = { ...local, [key]: store.histories[key] };
+      return { history: store.histories[key], nextLocal: combinedLocal };
     });
+    await saveLocalHistories(nextLocal);
     return { ok: true, history };
   }
   if (msg.type === 'PREVIEW_TOOL' || msg.type === 'EXECUTE_TOOL') {

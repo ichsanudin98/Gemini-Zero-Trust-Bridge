@@ -1,6 +1,11 @@
 // Shared by the extension and server. Classification grants no executable access:
 // selected toolchains, server argument validation and workspace checks still apply.
 globalThis.ZT = globalThis.ZT || {};
+const safeRelArg = a => typeof a === 'string' && !a.startsWith('-') && !a.startsWith('~') && /^(?!\/)(?!.*(^|\/)\.\.($|\/))[\w./-]+$/.test(a);
+const npmTailFlags = new Set(['--', '--if-present', '--run', '--runInBand', '--watch=false', '--no-watch', '--coverage', '--silent', '--bail', '--passWithNoTests']);
+const npxLocalTools = new Set(['tsc', 'eslint', 'prettier', 'vitest', 'jest', 'tsx', 'biome', 'svelte-check', 'astro']);
+const npxSafeFlags = new Set(['--noEmit', '--check', '--run', '--quiet', '--version', '-v', '-p', '--project', '--watch=false', '--no-watch', '--coverage', '--runInBand', '--bail', '--silent', '--passWithNoTests']);
+
 ZT.commandKind = call => {
   const { command, args } = call?.args || {};
   if (call?.tool !== 'run_command' || !Array.isArray(args) || args.length > 200 || args.some(a => typeof a !== 'string' || a.includes('\0'))) return 'manual';
@@ -20,8 +25,17 @@ ZT.commandKind = call => {
   if (command === 'npm') {
     const task = sub === 'run' ? rest[0] : sub;
     const tail = sub === 'run' ? rest.slice(1) : rest;
-    return ['build', 'test', 'lint', 'typecheck', 'check'].includes(task)
-      && tail.every(a => ['--', '--if-present', '--run', '--runInBand', '--watch=false', '--no-watch', '--coverage'].includes(a)) ? 'task' : 'manual';
+    const sep = tail.indexOf('--');
+    const beforeSep = sep < 0 ? tail : tail.slice(0, sep);
+    const afterSep = sep < 0 ? [] : tail.slice(sep + 1);
+    return ['build', 'test', 'lint', 'typecheck', 'check', 'type-check', 'format:check'].includes(task)
+      && beforeSep.every(a => npmTailFlags.has(a))
+      && afterSep.every(a => npmTailFlags.has(a) || safeRelArg(a)) ? 'task' : 'manual';
+  }
+  if (command === 'npx') {
+    const [tool, ...toolArgs] = rest;
+    return sub === '--no-install' && npxLocalTools.has(tool)
+      && toolArgs.every(a => npxSafeFlags.has(a) || safeRelArg(a)) ? 'task' : 'manual';
   }
   if (command === 'pytest') return args.every(a => !a.startsWith('-') || /^(-q|-v|-vv|-x|--disable-warnings|--maxfail=\d+|--tb=(short|long|line|native|no))$/.test(a)) ? 'task' : 'manual';
   if (command === 'go') return ['build', 'test', 'vet'].includes(sub)
@@ -34,4 +48,4 @@ ZT.commandKind = call => {
   // Installation, arbitrary runners/scripts, clean and other Git mutations remain manual.
   return 'manual';
 };
-ZT.commandChain = command => ({ npm: 'node', pytest: 'python', go: 'go', './gradlew': 'gradle' })[command];
+ZT.commandChain = command => ({ npm: 'node', npx: 'node', pytest: 'python', go: 'go', './gradlew': 'gradle' })[command];

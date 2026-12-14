@@ -14,7 +14,7 @@
   const context = () => Object.fromEntries(['bindingId', 'workspaceId', 'serverId', 'provider', 'conversationId', 'path'].map(key => [key, state[key]]));
   const identity = (s) => JSON.stringify([s.bindingId, s.workspaceId, s.serverId, s.provider, s.conversationId, s.path]);
   const valid = (item) => !switching && state.bound && path === location.pathname && queue.current(item) && identity(item.context) === identity(state);
-  let lastAttentionLevel = '', attentionTitleMarked = false, lastScanMs = 0, chimeEnabled = false, sharedAudioCtx = null;
+  let lastAttentionLevel = '', attentionTitleMarked = false, lastScanMs = 0, chimeEnabled = false, sharedAudioCtx = null, streamPollAt = 0, streamPolling = false;
   chrome.storage?.local?.get?.('ztPopupAppearance').then(data => { chimeEnabled = Boolean(data?.ztPopupAppearance?.chime); }).catch(() => {});
   chrome.storage?.onChanged?.addListener?.((changes, area) => {
     if (area === 'local' && changes.ztPopupAppearance) chimeEnabled = Boolean(changes.ztPopupAppearance.newValue?.chime);
@@ -178,7 +178,8 @@
       flushStalePending();
       let waitForStable = false;
       const generating = adapter.isGenerating();
-      for (const entry of adapter.blocks({ activeOnly: true })) {
+      const syncPending = [...queue.items.values()].some(item => item.syncProgress);
+      for (const entry of syncPending ? [] : adapter.blocks({ activeOnly: true })) {
         const { block, text, response } = entry;
         if (suppressed.has(block)) continue;
         if (adapter.isSupersededTurn?.(response)) continue;
@@ -187,10 +188,11 @@
         if (!observation || observation.text !== text) {
           observation = { text, since: Date.now() }; observations.set(block, observation);
         }
-        // Require both provider idle and unchanged complete JSON for at least 1.2 seconds.
-        if (generating || Date.now() - observation.since < 1200) { waitForStable = true; continue; }
         if (observation.admitted) continue;
         const call = ZT.parseCall(text);
+        const settleMs = call ? 450 : 950;
+        // Require provider idle plus adaptive text stability (shorter once valid JSON parses).
+        if (generating || Date.now() - observation.since < settleMs) { waitForStable = true; continue; }
         if (!call) {
           const error = ZT.callFormatError(text);
           if (!error) continue;
@@ -224,7 +226,7 @@
       }
       if (await publishSummary(generating)) waitForStable = true;
       if (state.conversationId?.includes('#')) { const users = adapter.userNodes(); if (users.length) newChatUsers = users; }
-      if (waitForStable) { clearTimeout(scanTimer); scanTimer = setTimeout(scan, 1300); }
+      if (waitForStable) { clearTimeout(scanTimer); scanTimer = setTimeout(scan, generating ? 900 : 500); }
       lastScanMs = Math.round((performance.now() - scanStart) * 10) / 10;
       scanning = false;
       reconcileSent(); render(); processAuto();
@@ -254,7 +256,11 @@
       if (valid(item)) {
         const advice = item.call.tool === 'write_file'
           ? 'Untuk file baru gunakan "expectedHash": "missing"; untuk file yang sudah ada, baca ulang dulu lalu pakai expectedHash terbarunya.'
-          : 'Baca ulang file dan buat call baru dengan oldText unik serta expectedHash terbaru.';
+          : item.call.tool === 'move_file'
+            ? 'Baca ulang file sumber/tujuan untuk expectedHash terbaru (tujuan baru tidak perlu targetExpectedHash).'
+            : item.call.tool === 'delete_file'
+              ? 'Baca ulang file untuk expectedHash terbaru sebelum menghapus.'
+              : 'Baca ulang file dan buat call baru dengan oldText unik serta expectedHash terbaru.';
         item.state = 'ERROR'; item.error = err.message; item.result = { ok: false, error: `Preview gagal; file belum diubah. ${err.message} ${advice}` };
         item.formatted = ZT.formatResult(item.call, item.result);
         if (isAuto) { auto.steps++; item.stopReason = auto.record(item.call, item.result); if (item.stopReason && !state.autoPolicy.autoInsert) { auto.pause(item.stopReason, 'repeated'); item.stopReason = ''; } }
@@ -270,7 +276,7 @@
       item.preview = null; item.state = 'PENDING'; notice('Preview diperlukan atau kedaluwarsa. Buat preview baru.'); render(); return false;
     }
     if (!isAuto && item.call.tool === 'run_command' && item.call.args.command === 'git' && ['commit', 'rm'].includes(item.call.args.args?.[0]) && !item.confirmed) return false;
-    busyItem = item; item.state = 'RUNNING'; item.startedAt = Date.now(); item.lastElapsed = 0; item.error = null; item.isAuto = isAuto; render();
+    busyItem = item; item.state = 'RUNNING'; item.startedAt = Date.now(); item.lastElapsed = 0; item.liveOutput = ''; item.error = null; item.isAuto = isAuto; streamPollAt = 0; render();
     try {
       const latest = await fresh(item);
       if (isAuto && (auto.paused || !ZT.autoEligible(item.call, latest.autoPolicy, latest))) throw new Error('Auto-Allow dimatikan.');
@@ -294,7 +300,7 @@
     } catch (err) {
       if (valid(item)) { item.state = 'ERROR'; item.error = err.message; auto.pause(err.message); notice(err.message); }
       return false;
-    } finally { if (busyItem === item) busyItem = null; render(); }
+    } finally { item.liveOutput = ''; if (busyItem === item) busyItem = null; render(); }
   }
   function waitForDelivery(item, result) {
     if (!deliveryWait || deliveryWait.id !== item.call.id || deliveryWait.kind !== result.waitKind) deliveryWait = { id: item.call.id, kind: result.waitKind, attempts: 0, since: Date.now() };
@@ -669,7 +675,13 @@
       for (const log of logs) if (log.undoId === undoId) log.undone = true;
       acknowledgeProgress(res.progressCursor, false);
       persist(); render();
-      notice(res.deleted ? `File baru ${res.filePath} dihapus.` : `Perubahan pada ${res.filePath} dikembalikan.`, { transient: true });
+      notice(res.restored
+        ? `File ${res.filePath} dipulihkan.`
+        : res.op === 'move'
+          ? `Pemindahan ${res.filePath} -> ${res.targetPath} dikembalikan.`
+          : res.deleted
+            ? `File baru ${res.filePath} dihapus.`
+            : `Perubahan pada ${res.filePath} dikembalikan.`, { transient: true });
     },
   });
   document.addEventListener('keydown', event => {
@@ -685,7 +697,7 @@
     let ed;
     if (mutations.every(m => widget.host === m.target || widget.host.contains(m.target)
       || ((ed ??= adapter.editor()), ed && (ed === m.target || ed.contains(m.target))))) return;
-    clearTimeout(scanTimer); scanTimer = setTimeout(scan, 450);
+    clearTimeout(scanTimer); scanTimer = setTimeout(scan, 250);
   });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-busy', 'data-is-streaming', 'disabled', 'readonly', 'contenteditable', 'aria-disabled', 'aria-hidden', 'hidden', 'inert', 'class', 'style'] });
   pollTimer = setInterval(() => {
@@ -710,6 +722,19 @@
     if (busyItem && ['RUNNING', 'PREVIEWING'].includes(busyItem.state) && busyItem.startedAt) {
       const elapsed = Math.floor((Date.now() - busyItem.startedAt) / 1000);
       if (elapsed !== busyItem.lastElapsed) { busyItem.lastElapsed = elapsed; render(); }
+      if (busyItem.state === 'RUNNING' && busyItem.call.tool === 'run_command' && elapsed >= 1 && !streamPolling && Date.now() - streamPollAt >= 900) {
+        const runningItem = busyItem;
+        streamPolling = true;
+        streamPollAt = Date.now();
+        ZT.message({ type: 'GET_COMMAND_STREAM', context: runningItem.context, requestId: runningItem.call.id }, 2500)
+          .then(res => {
+            if (busyItem === runningItem && runningItem.state === 'RUNNING' && res?.ok && typeof res.output === 'string' && res.output !== runningItem.liveOutput) {
+              runningItem.liveOutput = res.output;
+              render();
+            }
+          })
+          .finally(() => { streamPolling = false; });
+      }
     }
     if (auto.waiting && !auto.paused && (!auto.waiting.nextAt || auto.waiting.nextAt <= Date.now())) processAuto();
   }, 500);

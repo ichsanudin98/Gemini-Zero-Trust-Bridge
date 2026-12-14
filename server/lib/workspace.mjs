@@ -112,6 +112,26 @@ export function workspace(root) {
         ? `expectedHash tidak cocok (saat ini: ${baseHash}). Baca ulang file untuk mendapat isi dan expectedHash terbaru sebelum mengedit.`
         : 'File belum ada di disk; untuk membuat file baru lewat write_file, isi "expectedHash": "missing" (tidak perlu read_file/touch dulu).');
     }
+    if (tool === 'delete_file') {
+      if (!exists) throw new Error('File tidak ditemukan untuk dihapus.');
+      return { op: 'delete', target, before, after: '', baseHash, newHash: 'missing' };
+    }
+    if (tool === 'move_file') {
+      if (!exists) throw new Error('File sumber tidak ditemukan untuk dipindah.');
+      if (typeof args.targetPath !== 'string' || !args.targetPath) throw new Error('targetPath wajib diisi.');
+      const dest = resolve(args.targetPath, { write: true });
+      if (dest === target) throw new Error('filePath dan targetPath tidak boleh sama.');
+      const destExists = fs.existsSync(dest);
+      const destBefore = destExists ? read(dest) : '';
+      const destBaseHash = destExists ? hash(destBefore) : 'missing';
+      const expectedTarget = args.targetExpectedHash === undefined ? 'missing' : args.targetExpectedHash;
+      if (typeof expectedTarget !== 'string' || expectedTarget !== destBaseHash) {
+        throw new Error(destExists
+          ? `File tujuan "${args.targetPath}" sudah ada (SHA256: ${destBaseHash}). Kirim targetExpectedHash jika memang ingin menimpa.`
+          : 'File tujuan belum ada; gunakan targetExpectedHash="missing" atau hapus field tersebut.');
+      }
+      return { op: 'move', target, dest, before, after: before, baseHash, destBaseHash, destBefore, newHash: baseHash };
+    }
     let after;
     const crlfHint = before.includes('\r\n') ? ' File ini memakai akhir baris CRLF (\\r\\n).' : '';
     if (tool === 'patch_file') {
@@ -147,7 +167,7 @@ export function workspace(root) {
       after = args.content;
     }
     if (Buffer.byteLength(after) > MAX_FILE_BYTES) throw new Error('Konten melebihi 1 MB.');
-    return { target, before, after, baseHash, newHash: hash(after) };
+    return { op: 'write', target, before, after, baseHash, newHash: hash(after) };
   }
   function writeAtomic(safe, content) {
     fs.mkdirSync(path.dirname(safe), { recursive: true });
@@ -159,24 +179,52 @@ export function workspace(root) {
       fs.renameSync(temp, safe);
     } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
   }
+  function unlinkRegular(safe, label = 'target') {
+    const stat = fs.lstatSync(safe);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink > 1) throw new Error(`${label} bukan file biasa tanpa hardlink.`);
+    fs.unlinkSync(safe);
+  }
   function apply(editPlan) {
-    const { target, after, baseHash } = editPlan;
+    const { op, target, dest, after, baseHash, destBaseHash } = editPlan;
     const safe = resolve(path.relative(root, target), { write: true });
     const actual = fs.existsSync(safe) ? hash(read(safe)) : 'missing';
     if (actual !== baseHash) throw new Error('File berubah setelah preview. Buat preview baru.');
+    if (op === 'delete') {
+      unlinkRegular(safe, 'Target hapus');
+      return;
+    }
+    if (op === 'move') {
+      const safeDest = resolve(path.relative(root, dest), { write: true });
+      const actualDest = fs.existsSync(safeDest) ? hash(read(safeDest)) : 'missing';
+      if (actualDest !== destBaseHash) throw new Error('File tujuan berubah setelah preview. Buat preview baru.');
+      writeAtomic(safeDest, after);
+      unlinkRegular(safe, 'File sumber');
+      return;
+    }
     writeAtomic(safe, after);
   }
   function rollback(entry) {
     const safe = resolve(entry.filePath || path.relative(root, entry.target), { write: true });
     const exists = fs.existsSync(safe);
     const actual = exists ? hash(read(safe)) : 'missing';
+    if (entry.op === 'delete') {
+      if (actual !== 'missing') throw new Error('File sudah ada kembali; rollback hapus ditolak.');
+      writeAtomic(safe, entry.before);
+      return;
+    }
+    if (entry.op === 'move') {
+      if (actual !== 'missing') throw new Error('File asal sudah terisi; rollback pindah ditolak.');
+      const safeDest = resolve(entry.targetPath, { write: true });
+      const destActual = fs.existsSync(safeDest) ? hash(read(safeDest)) : 'missing';
+      if (destActual !== entry.newHash) throw new Error('File tujuan berubah setelah pemindahan; rollback ditolak.');
+      writeAtomic(safe, entry.before);
+      if (entry.destBaseHash === 'missing') unlinkRegular(safeDest, 'Target rollback');
+      else writeAtomic(safeDest, entry.destBefore);
+      return;
+    }
     if (actual !== entry.newHash) throw new Error('File berubah setelah edit ini; rollback ditolak agar perubahan terbaru tidak tertimpa.');
     if (entry.baseHash === 'missing') {
-      if (exists) {
-        const stat = fs.lstatSync(safe);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink > 1) throw new Error('Target rollback bukan file biasa.');
-        fs.unlinkSync(safe);
-      }
+      if (exists) unlinkRegular(safe, 'Target rollback');
       return;
     }
     writeAtomic(safe, entry.before);

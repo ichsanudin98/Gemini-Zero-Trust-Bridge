@@ -5,7 +5,8 @@
   "description": "Bridge workspace lokal untuk Gemini, ChatGPT, dan Claude: approval, preview diff, multi-workspace dan Auto-Allow per tab.",
   "permissions": [
     "storage",
-    "activeTab"
+    "activeTab",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",

@@ -95,13 +95,13 @@ test('pairing text accepts only a local port/token and never arbitrary URLs or h
 test('routine commands require an explicit policy and selected toolchain across ecosystems', () => {
   const z = core(), policy = z.modePolicy('edit'), state = { toolchains: ['node', 'python', 'go', 'gradle'] };
   const call = (command, args) => ({ tool: 'run_command', args: { command, args } });
-  for (const [command, args] of [['npm', ['run', 'build']], ['npm', ['test', '--', '--runInBand']], ['pytest', ['-q', 'tests']], ['go', ['test', './...']], ['./gradlew', ['build', '--no-daemon']]]) {
+  for (const [command, args] of [['npm', ['run', 'build']], ['npm', ['test', '--', '--runInBand']], ['npm', ['test', '--', 'tests/core.test.mjs']], ['npx', ['--no-install', 'tsc', '--noEmit']], ['npx', ['--no-install', 'eslint', 'src/app.js']], ['pytest', ['-q', 'tests']], ['go', ['test', './...']], ['./gradlew', ['build', '--no-daemon']]]) {
     const c = call(command, args);
     assert.equal(z.autoEligible(c, policy, state), true, command);
     assert.equal(z.autoEligible(c, { ...policy, autoTasks: false }, state), false);
     assert.equal(z.autoEligible(c, policy, { toolchains: [] }), false);
   }
-  for (const [command, args] of [['npm', ['install']], ['npm', ['run', 'build', '--', '--eval=payload']], ['npm', ['run', 'deploy']], ['npx', ['vite']], ['node', ['build.js']], ['python3', ['script.py']], ['go', ['generate', './...']], ['go', ['test', '-exec=runner', './...']], ['pytest', ['-p', 'plugin']], ['./gradlew', ['build', '--init-script=script.gradle']], ['./gradlew', ['clean', 'build']], ['git', ['add', 'file']], ['git', ['commit', '-m', 'message']], ['git', ['rm', 'file']]]) assert.equal(z.autoEligible(call(command, args), policy, state), false, command + args);
+  for (const [command, args] of [['npm', ['install']], ['npm', ['run', 'build', '--', '--eval=payload']], ['npm', ['test', '--', '../outside.js']], ['npm', ['run', 'deploy']], ['npx', ['vite']], ['npx', ['--no-install', 'evil-pkg']], ['npx', ['--no-install', 'tsc', '--eval=1']], ['node', ['build.js']], ['python3', ['script.py']], ['go', ['generate', './...']], ['go', ['test', '-exec=runner', './...']], ['pytest', ['-p', 'plugin']], ['./gradlew', ['build', '--init-script=script.gradle']], ['./gradlew', ['clean', 'build']], ['git', ['add', 'file']], ['git', ['commit', '-m', 'message']], ['git', ['rm', 'file']]]) assert.equal(z.autoEligible(call(command, args), policy, state), false, command + args);
   assert.equal(z.autoEligible(call('git', ['status', '--short']), z.modePolicy('read'), state), true);
   assert.equal(z.normalizePolicy({ autoRead: true, autoEdit: true }).autoTasks, false, 'old policies must not gain command execution');
   const a = new z.Automation();
@@ -249,4 +249,18 @@ test('formatInlineClipped enforces 2500-char inline budget with line continuatio
   assert(z.matchesDelivery(combined.replace(/\n/g, ''), combined));
   assert(!z.matchesDelivery('[TOOL_RESULT id="b1" status="OK"]\nfirst', combined));
 });
+
+test('file_outline obeys autoRead, move_file obeys autoEdit, and delete_file remains manual', () => {
+  const z = core(), readPolicy = z.modePolicy('read'), editPolicy = z.modePolicy('edit');
+  const outline = z.parseCall(JSON.stringify({ __agent_bridge__: 'v1', id: 'o1', tool: 'file_outline', args: { filePath: 'src/a.js' } }));
+  const move = z.parseCall(JSON.stringify({ __agent_bridge__: 'v1', id: 'm1', tool: 'move_file', args: { filePath: 'a.js', targetPath: 'b.js', expectedHash: 'abc' } }));
+  const del = z.parseCall(JSON.stringify({ __agent_bridge__: 'v1', id: 'd1', tool: 'delete_file', args: { filePath: 'b.js', expectedHash: 'abc' } }));
+  assert(outline && move && del);
+  assert.equal(z.autoEligible(outline, readPolicy), true);
+  assert.equal(z.autoEligible(move, readPolicy), false);
+  assert.equal(z.autoEligible(move, editPolicy), true);
+  assert.equal(z.autoEligible(del, editPolicy), false);
+  assert.equal(z.target(move), 'a.js → b.js');
+});
+
 

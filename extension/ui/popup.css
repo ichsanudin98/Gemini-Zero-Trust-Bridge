@@ -38,7 +38,7 @@ button { cursor: pointer; font-weight: 600; border: 1px solid #617872; border-ra
 button:hover { background: #252c30; }
 button:disabled,input:disabled,select:disabled { opacity: .55; cursor: not-allowed; }
 button:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-select,input[type=password],input[type=number] { width: 100%; min-width: 0; background: #252c30; color: #eff4f2; border: 1px solid #5b706b; border-radius: 7px; padding: 10px; font-size: 14px; }
+select,input[type=password],input[type=number],input[type=text] { width: 100%; min-width: 0; background: #252c30; color: #eff4f2; border: 1px solid #5b706b; border-radius: 7px; padding: 10px; font-size: 14px; }
 label { display: block; margin: 10px 0 5px; font-size: 13px; }
 .check { display: flex; align-items: flex-start; gap: 10px; margin: 12px 0; font-size: 14px; color: #eff4f2; cursor: pointer; }
 .check input { accent-color: var(--accent); width: 17px; height: 17px; flex-shrink: 0; margin: 2px 0 0; }

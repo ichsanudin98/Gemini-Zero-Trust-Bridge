@@ -45,7 +45,12 @@
     const input = name => f.doc.querySelector(`[data-toolchain="${name}"]`);
     for (const name of ['node', 'python']) { input(name).checked = true; input(name).dispatchEvent(new Event('change')); await wait(); }
     assert(f.w.popupFixture.state.sessions[43110].toolchains.join(',') === 'node,python', 'capabilities did not combine');
+    assert(!f.$('resetAccess').hidden, 'resetAccess should be visible when toolchains enabled');
     await f.change('allowGitWrite', true); assert(f.w.popupFixture.state.sessions[43110].toolchains.length === 2, 'git setting dropped toolchains');
+    f.$('resetAccess').click(); await wait();
+    assert(f.w.popupFixture.state.sessions[43110].toolchains.length === 0 && !f.w.popupFixture.state.sessions[43110].allowGitWrite, 'resetAccess did not clear permissions');
+    assert(f.$('resetAccess').hidden, 'resetAccess should hide when back to strict');
+    await f.change('terminalEnabled', true); input('node').checked = true; input('node').dispatchEvent(new Event('change')); await wait();
     await f.change('terminalEnabled', false); assert(f.w.popupFixture.state.sessions[43110].toolchains.length === 0, 'terminal not revoked');
   });
   await check('failed saves restore actual permissions and show a useful error', async () => {

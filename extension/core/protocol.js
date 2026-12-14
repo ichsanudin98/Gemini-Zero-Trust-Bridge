@@ -1,6 +1,6 @@
 globalThis.ZT = globalThis.ZT || {};
-ZT.readTools = new Set(['list_files', 'read_file', 'read_files', 'search_text', 'list_skills', 'read_skill', 'read_progress']);
-ZT.editTools = new Set(['patch_file', 'write_file']);
+ZT.readTools = new Set(['list_files', 'read_file', 'read_files', 'file_outline', 'search_text', 'list_skills', 'read_skill', 'read_progress']);
+ZT.editTools = new Set(['patch_file', 'write_file', 'delete_file', 'move_file']);
 ZT.parseCall = (text) => {
   if (typeof text !== 'string' || text.length > 1200000 || !text.trim().startsWith('{')) return null;
   try {
@@ -150,11 +150,14 @@ Args per tool:
 list_files: dir?,depth? (1-4),limit? (50),offset?
 read_file: filePath,startLine?,endLine? (default 100 baris; ~2500 karakter/halaman),numbered? (false),knownHash?
 read_files: files ([{filePath,startLine?,endLine?,numbered?,knownHash?}])
+file_outline: filePath,limit? (60),offset?
 search_text: query,dir?,extensions?,caseSensitive?,limit? (20),offset?
 list_skills: query?,limit? (20),offset?
 read_skill: skillId,path? (SKILL.md),startLine?,endLine?,knownHash?
 patch_file: filePath,oldText (unik),newText,edits? ([{oldText,newText}]),expectedHash
 write_file: filePath,content,expectedHash
+move_file: filePath,targetPath,expectedHash,targetExpectedHash?
+delete_file: filePath,expectedHash (selalu manual)
 read_progress: sinceCursor?
 update_progress: baseCursor,summary,goal?,decisions? (array string),next? (array string)
 run_command: command,args (array string)

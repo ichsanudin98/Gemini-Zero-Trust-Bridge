@@ -144,13 +144,13 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     try {
       const deadline = Date.now() + 3000;
       while (Date.now() < deadline) {
-        await wait(150);
+        await wait(100);
         if (cancelled()) return { ok: false, expectedDraft: expected, error: 'Penyisipan dihentikan karena konteks/kebijakan berubah. Periksa draft.' };
         if (edited) return { ok: false, expectedDraft: expected, error: 'Draft diedit saat hasil dimasukkan. Periksa draft sebelum melanjutkan.' };
         const current = editor();
         if (current && matchesDraft(current, expected)) {
           if (matchedEditor !== current) { matchedEditor = current; matchedAt = Date.now(); }
-          else if (Date.now() - matchedAt >= 300) { diagnose(current, expected, 'verified'); return { ok: true, draft: normalized(expected) }; }
+          else if (Date.now() - matchedAt >= 200) { diagnose(current, expected, 'verified'); return { ok: true, draft: normalized(expected) }; }
         } else { matchedEditor = null; matchedAt = 0; }
       }
       const current = editor();
@@ -354,9 +354,19 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
       }
       return out.reverse();
     },
-    diagnostics: () => ({ provider: config.name, build: BUILD_VERSION, editor: Boolean(editor()), send: Boolean(sendButton()),
-      delivery: lastDeliveryDiagnostic, responses: responseNodes().length, generating: busy(), draft: Boolean(editor() && text(editor()).trim()),
-      capabilities: { scan: true, insert: Boolean(editor()), attach: Boolean(editor()), autoSend: Boolean(editor() && sendButton()), handoff: true } }),
+    diagnostics: () => {
+      const ed = editor(), sendBtn = sendButton(), responses = responseNodes(), users = userNodes();
+      const hasEditorNode = config.editors.some(s => Boolean(doc.querySelector(s)));
+      const selectorIssues = [];
+      if (!hasEditorNode) selectorIssues.push('editor');
+      if (users.length && !responses.length && !busy()) selectorIssues.push('responses');
+      return {
+        provider: config.name, build: BUILD_VERSION, editor: Boolean(ed), send: Boolean(sendBtn),
+        delivery: lastDeliveryDiagnostic, responses: responses.length, users: users.length, generating: busy(),
+        draft: Boolean(ed && text(ed).trim()), selectorIssues,
+        capabilities: { scan: true, insert: Boolean(ed), attach: Boolean(ed), autoSend: Boolean(ed && sendBtn), handoff: true },
+      };
+    },
     insert, attachFile, send,
   };
 };

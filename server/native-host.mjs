@@ -1,0 +1,188 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const NATIVE_HOST_NAME = 'com.zerotrustbridge.host';
+const MAX_MESSAGE_BYTES = 1024 * 1024;
+const SERVER_ENTRY = fileURLToPath(new URL('./server.mjs', import.meta.url));
+const HOST_ENTRY = fileURLToPath(import.meta.url);
+
+export function encodeNativeMessage(obj) {
+  const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+  if (payload.length > MAX_MESSAGE_BYTES) throw new Error('Pesan native melebihi 1 MB.');
+  const header = Buffer.allocUnsafe(4);
+  header.writeUInt32LE(payload.length, 0);
+  return Buffer.concat([header, payload]);
+}
+
+export function createNativeReader(onMessage) {
+  let buffer = Buffer.alloc(0);
+  return chunk => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 4) {
+      const length = buffer.readUInt32LE(0);
+      if (length === 0 || length > MAX_MESSAGE_BYTES) {
+        buffer = Buffer.alloc(0);
+        throw new Error('Panjang pesan native tidak valid.');
+      }
+      if (buffer.length < 4 + length) return;
+      const body = buffer.subarray(4, 4 + length).toString('utf8');
+      buffer = buffer.subarray(4 + length);
+      onMessage(JSON.parse(body));
+    }
+  };
+}
+
+function findAvailablePort(preferred = 43110) {
+  const tryPort = port => new Promise(resolve => {
+    const srv = net.createServer();
+    srv.once('error', () => resolve(null));
+    srv.listen(port, '127.0.0.1', () => {
+      const bound = srv.address().port;
+      srv.close(() => resolve(bound));
+    });
+  });
+  return (async () => {
+    const base = Number.isInteger(preferred) && preferred >= 1024 && preferred <= 65535 ? preferred : 43110;
+    for (let p = base; p < Math.min(65535, base + 25); p++) {
+      const free = await tryPort(p);
+      if (free) return free;
+    }
+    const ephemeral = await tryPort(0);
+    if (!ephemeral) throw new Error('Tidak ada port lokal 127.0.0.1 yang tersedia.');
+    return ephemeral;
+  })();
+}
+
+export async function launchWorkspaceServer({ workspacePath, extensionId, port, dockerImage, commandTimeout, spawnFn = spawn } = {}) {
+  if (!/^[a-p]{32}$/.test(String(extensionId || ''))) throw new Error('Extension ID tidak valid.');
+  if (typeof workspacePath !== 'string' || !workspacePath.trim()) throw new Error('Path workspace wajib diisi.');
+  const expanded = workspacePath.trim().replace(/^~(?=$|[/\\])/, os.homedir());
+  const resolved = path.resolve(expanded);
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) throw new Error(`Folder workspace tidak ditemukan: ${resolved}`);
+  const realWorkspace = fs.realpathSync(resolved);
+  const chosenPort = await findAvailablePort(port);
+
+  const args = [SERVER_ENTRY, '--workspace', realWorkspace, '--ext-id', extensionId, '--port', String(chosenPort)];
+  if (typeof dockerImage === 'string' && dockerImage.trim()) args.push('--docker', dockerImage.trim());
+  if (Number.isInteger(commandTimeout) && commandTimeout >= 100 && commandTimeout <= 300000) args.push('--command-timeout', String(commandTimeout));
+
+  const child = spawnFn(process.execPath, args, {
+    cwd: realWorkspace,
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  return new Promise((resolve, reject) => {
+    let stdout = '', stderr = '', done = false;
+    const finish = (fn, val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+    const timer = setTimeout(() => {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+      finish(reject, new Error(stderr.trim() || 'Timeout menunggu server Zero Trust Bridge aktif.'));
+    }, 10000);
+
+    child.stdout.on('data', chunk => {
+      stdout += chunk.toString('utf8');
+      const match = /Koneksi\s*:\s*ztbridge:v1:(\d+):([a-f0-9]{64})/.exec(stdout);
+      if (!match) return;
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      finish(resolve, { ok: true, port: Number(match[1]), token: match[2], workspace: path.basename(realWorkspace), pid: child.pid });
+    });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    child.once('error', err => finish(reject, err));
+    child.once('exit', code => {
+      finish(reject, new Error(stderr.trim() || stdout.trim() || `Server berhenti lebih awal (exit ${code}).`));
+    });
+  });
+}
+
+export function buildManifest({ extensionIds, hostPath = HOST_ENTRY } = {}) {
+  const validIds = (extensionIds || []).map(x => x.trim()).filter(id => /^[a-p]{32}$/.test(id));
+  if (!validIds.length) throw new Error('Minimal satu Extension ID (32 karakter a-p) wajib diisi.');
+  return {
+    name: NATIVE_HOST_NAME,
+    description: 'Zero Trust Bridge local workspace launcher',
+    path: hostPath,
+    type: 'stdio',
+    allowed_origins: validIds.map(id => `chrome-extension://${id}/`),
+  };
+}
+
+export function installNativeManifest({ extensionIds, configHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), hostPath = HOST_ENTRY } = {}) {
+  fs.chmodSync(hostPath, 0o755);
+  const manifest = buildManifest({ extensionIds, hostPath });
+  const browsers = ['google-chrome', 'chromium', 'BraveSoftware/Brave-Browser', 'microsoft-edge'];
+  const written = [];
+  for (const browser of browsers) {
+    const browserDir = path.join(configHome, browser);
+    if (browser !== 'google-chrome' && browser !== 'chromium' && !fs.existsSync(browserDir)) continue;
+    const targetDir = path.join(browserDir, 'NativeMessagingHosts');
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o755 });
+    const file = path.join(targetDir, `${NATIVE_HOST_NAME}.json`);
+    fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o644 });
+    written.push(file);
+  }
+  return { manifest, written };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  if (process.argv.includes('--install')) {
+    const idx = process.argv.indexOf('--ext-id');
+    const rawIds = idx >= 0 ? process.argv[idx + 1] : '';
+    try {
+      const { written } = installNativeManifest({ extensionIds: String(rawIds || '').split(',') });
+      console.log(`Native messaging host terpasang untuk ${NATIVE_HOST_NAME}:\n${written.map(f => `  - ${f}`).join('\n')}`);
+    } catch (err) {
+      console.error(err.message);
+      process.exitCode = 1;
+    }
+  } else {
+    const originMatch = /^chrome-extension:\/\/([a-p]{32})\/?$/.exec(process.argv[2] || '');
+    const callerExtId = originMatch ? originMatch[1] : null;
+    const reply = obj => process.stdout.write(encodeNativeMessage(obj));
+    const feed = createNativeReader(async msg => {
+      try {
+        if (msg?.action === 'ping') {
+          reply({ ok: true, name: NATIVE_HOST_NAME, version: '2.7.4', platform: process.platform });
+          process.exit(0);
+        }
+        if (msg?.action === 'launch') {
+          const extId = callerExtId || (/^[a-p]{32}$/.test(msg.extensionId || '') ? msg.extensionId : null);
+          const result = await launchWorkspaceServer({
+            workspacePath: msg.workspacePath,
+            extensionId: extId,
+            port: msg.port ? Number(msg.port) : undefined,
+            dockerImage: msg.dockerImage,
+            commandTimeout: msg.commandTimeout ? Number(msg.commandTimeout) : undefined,
+          });
+          reply(result);
+          process.exit(0);
+        }
+        reply({ ok: false, error: 'Aksi native host tidak dikenal.' });
+        process.exit(0);
+      } catch (err) {
+        reply({ ok: false, error: err.message || 'Gagal menjalankan bridge.' });
+        process.exit(0);
+      }
+    });
+    process.stdin.on('data', chunk => {
+      try { feed(chunk); }
+      catch (err) {
+        reply({ ok: false, error: err.message });
+        process.exit(1);
+      }
+    });
+    process.stdin.once('end', () => process.exit(0));
+  }
+}

@@ -59,7 +59,7 @@
       </div>
     </fieldset>
     <p id="accessHint" class="hint"></p>
-    <span id="accessBadge" class="saved" role="status"></span>
+    <div class="row"><button id="resetAccess" type="button" class="text-button" hidden>Reset ke strict</button><span id="accessBadge" class="saved" role="status"></span></div>
   </details>
 
   <details id="connectPanel">
@@ -68,6 +68,14 @@
       <div id="onboardingSteps" class="onboarding-box">
         <p class="hint"><strong>Setup pertama kali?</strong> Salin ID ekstensi untuk memulai server lokal, lalu tempel kode koneksi di bawah.</p>
         <button id="copyIdInline" type="button" class="subtle">Salin ID ekstensi</button>
+      </div>
+      <div id="nativeBox">
+        <label for="nativeWorkspace">Buka otomatis dari folder (opsional)</label>
+        <div class="row">
+          <input id="nativeWorkspace" type="text" autocomplete="off" spellcheck="false" class="grow" placeholder="/path/ke/workspace">
+          <button id="nativeLaunch" type="button" class="subtle">Buka</button>
+        </div>
+        <p class="hint">Atau tempel kode koneksi dari terminal:</p>
       </div>
       <label for="connectionCode">Kode koneksi</label>
       <input id="connectionCode" type="password" autocomplete="off" spellcheck="false" placeholder="Tempel ztbridge:v1:... dari terminal">

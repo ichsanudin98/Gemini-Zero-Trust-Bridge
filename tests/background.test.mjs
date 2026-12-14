@@ -224,3 +224,89 @@ test('multi-segment provider chat routes keep persistent IDs while new chats sta
   assert.equal((await h.state(13)).conversationId, '/g/g-custom/c/thread-99');
   assert.equal((await h.state(14)).conversationId, '/g/g-custom#doc-14');
 });
+
+function persistentHarness(localBacking = {}, nativeHook = null) {
+  let sessionStorage = {}, listener, transportHook;
+  const tabs = { 1: { id: 1, url: 'https://gemini.google.com/app/one' } };
+  const calls = [], ext = 'a'.repeat(32), popup = { id: ext, url: `chrome-extension://${ext}/popup.html` };
+  const health = { ok: true, protocolVersion: 2, workspace: 'demo', workspaceId: 'workspace', serverId: 'server', profile: 'strict', toolchains: [], allowedCommands: ['git', 'ls'] };
+  const chrome = {
+    runtime: {
+      id: ext, getURL: p => `chrome-extension://${ext}/${p}`, onMessage: { addListener: fn => { listener = fn; } },
+      sendNativeMessage: async (host, payload) => {
+        if (nativeHook) return nativeHook(host, payload);
+        throw new Error('Specified native messaging host not found.');
+      },
+    },
+    storage: {
+      session: { setAccessLevel: async () => {}, get: async key => structuredClone({ [key]: sessionStorage[key] }), set: async data => { Object.assign(sessionStorage, structuredClone(data)); } },
+      local: { get: async key => structuredClone({ [key]: localBacking[key] }), set: async data => { Object.assign(localBacking, structuredClone(data)); } },
+    },
+    tabs: { get: async id => structuredClone(tabs[id]), query: async () => Object.values(tabs), sendMessage: async () => {}, onRemoved: { addListener: () => {} } },
+  };
+  const ctx = vm.createContext({ chrome, crypto, console, URL, AbortController, setTimeout, clearTimeout, fetch: async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    if (transportHook) { const intercepted = await transportHook(url, JSON.parse(init.body)); if (intercepted) return { ok: true, json: async () => intercepted }; }
+    return { ok: true, json: async () => url.endsWith('/health') ? structuredClone(health) : { ok: true, running: true, output: 'stream-ok' } };
+  } });
+  ctx.importScripts = (...files) => files.forEach(file => vm.runInContext(fs.readFileSync(new URL(`../extension/${file}`, import.meta.url), 'utf8'), ctx));
+  vm.runInContext(fs.readFileSync(new URL('../extension/background.js', import.meta.url), 'utf8'), ctx);
+  const sender = id => ({ id: ext, frameId: 0, tab: tabs[id], documentId: `doc-${id}`, origin: new URL(tabs[id].url).origin, url: tabs[id].url });
+  const send = (message, from = popup) => new Promise(resolve => listener(message, from, resolve));
+  const connect = id => send({ type: 'CONNECT_SESSION', port: 43110, token: 'b'.repeat(64), bindTabId: id });
+  const state = async id => (await send({ type: 'GET_TAB_STATE' }, sender(id))).state;
+  return { send, sender, connect, state, calls, popup, localBacking, intercept: fn => { transportHook = fn; } };
+}
+
+test('histories and notes persist across session restarts in storage.local without storing secrets, and wipe clears them', async () => {
+  const localBacking = {};
+  let h = persistentHarness(localBacking);
+  await h.connect(1);
+  let c = await h.state(1);
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: c.bindingId, autoPolicy: { autoRead: true, autoEdit: true } });
+  const saved = await h.send({ type: 'SAVE_HISTORY', context: c, seen: [['id1', 'sig1']], logs: [{ call: { id: 'id1', tool: 'read_file', args: { filePath: 'a.js' } }, status: 'SENT' }], notes: 'keep note across restart' }, h.sender(1));
+  assert.equal(saved.ok, true);
+  assert.doesNotMatch(JSON.stringify(localBacking), /bbbbbbbb|autoPolicy|autoEdit|sessions|bindings/);
+
+  // Simulate Chrome restart: empty session storage, same chrome.storage.local backing
+  h = persistentHarness(localBacking);
+  await h.connect(1);
+  c = await h.state(1);
+  assert.equal(c.autoPolicy.autoRead, false, 'restart must reset Auto-Allow to manual');
+  const restored = await h.send({ type: 'GET_HISTORY', context: c }, h.sender(1));
+  assert.equal(restored.history.notes, 'keep note across restart');
+  assert.equal(restored.history.logs.length, 1);
+
+  // Wipe clears persisted local history as well
+  await h.send({ type: 'WIPE_SESSION', port: 'ALL' });
+  h = persistentHarness(localBacking);
+  await h.connect(1);
+  const wiped = await h.send({ type: 'GET_HISTORY', context: await h.state(1) }, h.sender(1));
+  assert.equal(wiped.history.notes, '');
+  assert.equal(wiped.history.logs.length, 0);
+});
+
+test('background streams command tail, refuses auto delete_file, and supports native launch without leaking tokens', async () => {
+  const localBacking = {};
+  const h = persistentHarness(localBacking, async (host, payload) => {
+    assert.equal(host, 'com.zerotrustbridge.host');
+    assert.equal(payload.action, 'launch');
+    return { ok: true, port: 43111, token: 'c'.repeat(64), workspace: 'demo' };
+  });
+  const launched = await h.send({ type: 'LAUNCH_NATIVE', workspacePath: '/tmp/demo', bindTabId: 1 });
+  assert.equal(launched.ok, true);
+  assert.equal(launched.port, 43111);
+  assert.doesNotMatch(JSON.stringify(launched), /cccccccc/);
+
+  const c = await h.state(1);
+  assert.doesNotMatch(JSON.stringify(c), /cccccccc/);
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: c.bindingId, autoPolicy: { autoRead: true, autoEdit: true } });
+  const delAuto = await h.send({ type: 'EXECUTE_TOOL', context: c, isAuto: true, call: { id: 'del-1', tool: 'delete_file', args: { filePath: 'a.js', expectedHash: 'h' } } }, h.sender(1));
+  assert.equal(delAuto.ok, false);
+
+  const stream = await h.send({ type: 'GET_COMMAND_STREAM', context: c, requestId: 'cmd-1' }, h.sender(1));
+  assert.equal(stream.ok, true);
+  assert.equal(stream.output, 'stream-ok');
+  assert.equal(h.calls.at(-1).url.endsWith('/command-output'), true);
+});
+

@@ -63,7 +63,13 @@ function render() {
   $('terminalEnabled').disabled = !online || saving || !supportsChains;
   for (const input of chainInputs) input.disabled = !online || saving || !supportsChains;
   $('accessSummary').textContent = chains.length ? `${chains.map(name => chainNames[name]).join(', ')}` : 'File & Git';
-  $('accessHint').textContent = !supportsChains && connected ? 'Restart server lalu hubungkan kembali untuk memilih beberapa toolchain.' : session?.dockerMode ? 'Perintah dijalankan dalam Docker.' : '';
+  const accessNotes = [];
+  if (!supportsChains && connected) accessNotes.push('Restart server lalu hubungkan kembali untuk memilih beberapa toolchain.');
+  else if (session?.restoredConfig) accessNotes.push('Izin dipulihkan dari sesi sebelumnya (berlaku 7 hari).');
+  if (session?.dockerMode) accessNotes.push('Perintah dijalankan dalam Docker.');
+  $('accessHint').textContent = accessNotes.join(' ');
+  $('resetAccess').hidden = !connected || !supportsChains || (!chains.length && !session?.allowGitWrite);
+  $('resetAccess').disabled = !online || saving || !supportsChains;
   $('policyInfo').textContent = session ? `Perintah: ${(session.allowedCommands || []).join(', ')}. Git: ${session.allowGitWrite ? 'perubahan lokal diizinkan' : 'baca saja'}. Docker: ${session.dockerMode ? 'aktif' : 'mati'}.` : '';
   options($('forgetSession'), sessions); $('forgetSession').disabled = saving || !sessions.length;
   for (const id of ['forget', 'wipeAll']) $(id).disabled = saving || !sessions.length;
@@ -128,6 +134,10 @@ $('terminalEnabled').addEventListener('change', () => {
 });
 for (const input of chainInputs) input.addEventListener('change', () => setAccess());
 $('allowGitWrite').addEventListener('change', () => setAccess(terminalChoices));
+$('resetAccess').addEventListener('click', () => {
+  $('allowGitWrite').checked = false;
+  setAccess([]);
+});
 $('tabWorkspaceSelect').addEventListener('change', async () => {
   if (!$('tabWorkspaceSelect').value) return;
   if (await mutate({ type: 'BIND_TAB', tabId: activeTabId, port: Number($('tabWorkspaceSelect').value) })) { $('workspacePicker').open = false; focusMode(); }
@@ -136,6 +146,18 @@ $('unbind').addEventListener('click', () => mutate({ type: 'BIND_TAB', tabId: ac
 $('connectionCode').addEventListener('input', () => {
   const parsed = ZT.parseConnection($('connectionCode').value);
   $('connectionHint').textContent = parsed ? `Port ${parsed.port} terdeteksi. Klik Hubungkan untuk melanjutkan.` : 'Port dan token dibaca otomatis. Token hanya disimpan selama sesi browser.';
+});
+$('nativeLaunch').addEventListener('click', async () => {
+  const workspacePath = $('nativeWorkspace').value.trim();
+  if (!workspacePath) { feedback('Masukkan path folder workspace lokal terlebih dahulu.'); $('nativeWorkspace').focus(); return; }
+  appearance.lastWorkspace = workspacePath;
+  chrome.storage.local.set({ ztPopupAppearance: appearance }).catch(() => {});
+  const port = Number($('port').value);
+  if (await mutate({ type: 'LAUNCH_NATIVE', workspacePath, port: Number.isInteger(port) && port >= 1024 ? port : undefined, bindTabId: isProviderTab ? activeTabId : null })) {
+    $('connectPanel').open = false;
+    await refresh({ suggestPort: true });
+    if (isProviderTab) focusMode();
+  }
 });
 $('connectForm').addEventListener('submit', async event => {
   event.preventDefault();
@@ -166,5 +188,6 @@ $('attentionChime').addEventListener('change', () => {
 (async () => {
   try { appearance = (await chrome.storage.local.get('ztPopupAppearance')).ztPopupAppearance || {}; } catch { /* Appearance never blocks connection. */ }
   $('attentionChime').checked = Boolean(appearance.chime);
+  if (typeof appearance.lastWorkspace === 'string' && !$('nativeWorkspace').value) $('nativeWorkspace').value = appearance.lastWorkspace;
   await refresh({ suggestPort: true });
 })().catch(error => feedback(error.message));

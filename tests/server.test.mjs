@@ -344,7 +344,7 @@ test('read_files reads multiple files with hashes, knownHash, paging budget and 
 });
 
 test('expanded sensitiveName blocks credential artifacts while allowing source files and directories', async t => {
-  const f = await fixture(); t.after(f.close);
+  const f = await fixture(t);
   fs.mkdirSync(path.join(f.root, 'src', 'tokens'), { recursive: true });
   fs.writeFileSync(path.join(f.root, 'src', 'tokens', 'token_utils.py'), 'def make_token(): return 1\n');
   fs.writeFileSync(path.join(f.root, 'src', 'tokens', 'tokens.css'), ':root { --token-gap: 4px; }\n');
@@ -361,7 +361,8 @@ test('expanded sensitiveName blocks credential artifacts while allowing source f
 });
 
 test('run_command redacts secrets before clipping output and errors', async t => {
-  const f = await fixture(); t.after(f.close);
+  const f = await fixture(t);
+  await f.post('/config', { toolchains: ['node'] });
   fs.writeFileSync(path.join(f.root, 'leak.mjs'), [
     'console.log("OPENAI=sk-proj-1234567890abcdef");',
     'console.log("Authorization: Bearer superSecretBearer123");',
@@ -370,19 +371,19 @@ test('run_command redacts secrets before clipping output and errors', async t =>
     'console.log("AIzaSyA123456789012345678901234567890123");',
     'process.exit(1);',
   ].join('\n'));
-  const res = await f.post('/execute', { ...f.call('run_command', { command: 'node', args: ['leak.mjs'] }), progressCursor: f.progressCursor });
+  const res = await f.post('/execute', f.call('run_command', { command: 'node', args: ['leak.mjs'] }));
   assert.equal(res.ok, false);
   assert.doesNotMatch(res.error, /1234567890abcdef|superSecretBearer123|pass987|AIzaSyA/);
   assert.match(res.error, /\[redacted\]/);
 });
 
 test('POST /undo reverts edits only when current file hash still matches newHash', async t => {
-  const f = await fixture(); t.after(f.close);
+  const f = await fixture(t);
   const read1 = await f.execute('read_file', { filePath: 'sample.txt' });
-  const preview = await f.post('/preview', f.call('patch_file', { filePath: 'sample.txt', oldText: 'beta', newText: 'gamma', expectedHash: read1.fileHash }));
-  const applied = await f.post('/execute', { ...f.call('patch_file', { filePath: 'sample.txt', oldText: 'beta', newText: 'gamma', expectedHash: read1.fileHash }), approvalId: preview.approvalId, progressCursor: f.progressCursor });
+  const patchCall = f.call('patch_file', { filePath: 'sample.txt', oldText: 'beta', newText: 'gamma', expectedHash: read1.fileHash });
+  const preview = await f.post('/preview', patchCall);
+  const applied = await f.post('/execute', { ...patchCall, approvalId: preview.approvalId });
   assert.equal(applied.ok, true); assert.ok(applied.undoId);
-  f.progressCursor = applied.progressCursor;
   assert.equal(fs.readFileSync(path.join(f.root, 'sample.txt'), 'utf8'), 'alpha\ngamma\n');
   // Tamper externally -> rollback must fail closed.
   fs.writeFileSync(path.join(f.root, 'sample.txt'), 'alpha\nmanual\n');
@@ -397,9 +398,9 @@ test('POST /undo reverts edits only when current file hash still matches newHash
   const reused = await f.post('/undo', { undoId: applied.undoId, context: f.call('patch_file', { filePath: 'sample.txt' }).context });
   assert.equal(reused.ok, false);
   // Creating new file and undoing deletes the created file.
-  f.progressCursor = undone.progressCursor;
-  const createPreview = await f.post('/preview', f.call('write_file', { filePath: 'created.txt', content: 'new\n', expectedHash: 'missing' }));
-  const created = await f.post('/execute', { ...f.call('write_file', { filePath: 'created.txt', content: 'new\n', expectedHash: 'missing' }), approvalId: createPreview.approvalId, progressCursor: f.progressCursor });
+  const createCall = f.call('write_file', { filePath: 'created.txt', content: 'new\n', expectedHash: 'missing' });
+  const createPreview = await f.post('/preview', createCall);
+  const created = await f.post('/execute', { ...createCall, approvalId: createPreview.approvalId });
   assert.equal(fs.existsSync(path.join(f.root, 'created.txt')), true);
   const removed = await f.post('/undo', { undoId: created.undoId, context: f.call('write_file', { filePath: 'created.txt' }).context });
   assert.equal(removed.ok, true); assert.equal(removed.deleted, true);
@@ -407,7 +408,8 @@ test('POST /undo reverts edits only when current file hash still matches newHash
 });
 
 test('POST /handoff-context lists dirty Git files excluding sensitive paths', async t => {
-  const f = await fixture({ git: true }); t.after(f.close);
+  const f = await fixture(t);
+  f.git('init', '-q');
   fs.writeFileSync(path.join(f.root, 'dirty.txt'), 'changed\n');
   fs.writeFileSync(path.join(f.root, '.npmrc'), '//registry.npmjs.org/:_authToken=secret\n');
   const ctx = await f.post('/handoff-context', { context: f.call('read_progress').context });
@@ -417,7 +419,7 @@ test('POST /handoff-context lists dirty Git files excluding sensitive paths', as
 });
 
 test('search_text skips .venv and __pycache__ while finding project matches', async t => {
-  const f = await fixture(); t.after(f.close);
+  const f = await fixture(t);
   fs.mkdirSync(path.join(f.root, '.venv', 'lib'), { recursive: true });
   fs.writeFileSync(path.join(f.root, '.venv', 'lib', 'ignored.py'), 'NEEDLE_TOKEN\n');
   fs.writeFileSync(path.join(f.root, 'app.py'), 'def fn(): return "Needle_Token"\n');
@@ -428,7 +430,7 @@ test('search_text skips .venv and __pycache__ while finding project matches', as
 });
 
 test('edit preview and command allowlist errors give self-healing hints', async t => {
-  const f = await fixture(); t.after(f.close);
+  const f = await fixture(t);
   const missingHash = await f.post('/preview', f.call('write_file', { filePath: 'brand-new.ts', content: 'export {};\n' }));
   assert.equal(missingHash.ok, false);
   assert.match(missingHash.error, /"expectedHash": "missing"/);
@@ -444,6 +446,129 @@ test('edit preview and command allowlist errors give self-healing hints', async 
   assert.equal(crlfPatch.ok, false);
   assert.match(crlfPatch.error, /CRLF/);
 });
+
+test('workspace config persists across restarts with TTL, resets to strict, and ignores symlinked config', async t => {
+  const f = await fixture(t);
+  const stateDir = path.join(f.temp, 'state');
+  const updated = await f.post('/config', { toolchains: ['node', 'python'], allowGitWrite: true });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.restoredConfig, false);
+  const wsId = updated.workspaceId;
+  await f.bridge.close();
+
+  const b2 = createBridge({ workspacePath: f.root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, progressDirectory: stateDir });
+  await b2.listen();
+  const s2 = b2.status();
+  assert.equal(s2.restoredConfig, true);
+  assert.deepEqual(s2.toolchains, ['node', 'python']);
+  assert.equal(s2.allowGitWrite, true);
+  await b2.close();
+
+  const bEphemeral = createBridge({ workspacePath: f.root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, progressDirectory: stateDir, persistConfig: false });
+  assert.equal(bEphemeral.status().restoredConfig, false);
+  assert.deepEqual(bEphemeral.status().toolchains, []);
+  assert.equal(bEphemeral.status().allowGitWrite, false);
+  await bEphemeral.close();
+
+  const cfgFile = path.join(stateDir, `${wsId}.config.json`);
+  const parsed = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  parsed.expiresAt = Date.now() - 1000;
+  fs.writeFileSync(cfgFile, JSON.stringify(parsed));
+  const bExpired = createBridge({ workspacePath: f.root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, progressDirectory: stateDir });
+  assert.equal(bExpired.status().restoredConfig, false);
+  assert.deepEqual(bExpired.status().toolchains, []);
+  assert.equal(fs.existsSync(cfgFile), false);
+  await bExpired.close();
+
+  const b3 = createBridge({ workspacePath: f.root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, progressDirectory: stateDir });
+  const { port: p3 } = await b3.listen();
+  await new Promise((resolve, reject) => {
+    const req = http.request(`http://127.0.0.1:${p3}/config`, { method: 'POST', headers: {
+      Origin: `chrome-extension://${'a'.repeat(32)}`, Authorization: `Bearer ${b3.token}`, 'Content-Type': 'application/json',
+    } }, res => { res.resume(); res.on('end', resolve); });
+    req.on('error', reject); req.end(JSON.stringify({ toolchains: ['go'], allowGitWrite: false }));
+  });
+  await b3.close();
+  const decoy = path.join(stateDir, 'decoy.json');
+  fs.writeFileSync(decoy, fs.readFileSync(cfgFile, 'utf8'));
+  fs.unlinkSync(cfgFile);
+  fs.symlinkSync(decoy, cfgFile);
+  const bSymlink = createBridge({ workspacePath: f.root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, progressDirectory: stateDir });
+  assert.equal(bSymlink.status().restoredConfig, false);
+  assert.deepEqual(bSymlink.status().toolchains, []);
+  await bSymlink.close();
+});
+
+test('file_outline extracts multi-language symbols and delete_file / move_file enforce preview, manual delete, and rollback', async t => {
+  const f = await fixture(t);
+  fs.writeFileSync(path.join(f.root, 'mod.js'), 'export class AuthService {\n  async login(user) {\n    if (user) return true;\n    return false;\n  }\n}\nexport function helperFn() {}\nconst arrowFn = (x) => x;\n');
+  const outline = await f.execute('file_outline', { filePath: 'mod.js' });
+  assert.equal(outline.ok, true);
+  assert.match(outline.output, /L1: class AuthService/);
+  assert.match(outline.output, /L2: method login/);
+  assert.doesNotMatch(outline.output, /method if/);
+  assert.match(outline.output, /L7: fn helperFn/);
+  assert.match(outline.output, /L8: fn arrowFn/);
+  assert.equal((await f.execute('file_outline', { filePath: '.env' })).ok, false);
+
+  // move_file: move mod.js -> lib/mod.js, refuse accidental overwrite, support rollback
+  fs.writeFileSync(path.join(f.root, 'existing.js'), 'keep\n');
+  const overwriteBlocked = await f.post('/preview', f.call('move_file', { filePath: 'mod.js', targetPath: 'existing.js', expectedHash: outline.fileHash }));
+  assert.equal(overwriteBlocked.ok, false);
+  const mvCall = f.call('move_file', { filePath: 'mod.js', targetPath: 'lib/mod.js', expectedHash: outline.fileHash });
+  const mvPreview = await f.post('/preview', mvCall);
+  assert.equal(mvPreview.ok, true);
+  assert.match(mvPreview.diff, /rename from mod\.js/);
+  const moved = await f.post('/execute', { ...mvCall, approvalId: mvPreview.approvalId });
+  assert.equal(moved.ok, true);
+  assert.equal(fs.existsSync(path.join(f.root, 'mod.js')), false);
+  assert.equal(fs.existsSync(path.join(f.root, 'lib/mod.js')), true);
+  const undoneMove = await f.post('/undo', { undoId: moved.undoId, context: f.call('move_file', { filePath: 'mod.js', targetPath: 'lib/mod.js' }).context });
+  assert.equal(undoneMove.ok, true);
+  assert.equal(fs.existsSync(path.join(f.root, 'mod.js')), true);
+  assert.equal(fs.existsSync(path.join(f.root, 'lib/mod.js')), false);
+
+  // delete_file: must refuse isAuto, allow preview+execute, and restore via /undo
+  const delCall = f.call('delete_file', { filePath: 'mod.js', expectedHash: outline.fileHash });
+  const delPreview = await f.post('/preview', delCall);
+  assert.equal(delPreview.ok, true);
+  assert.match(delPreview.diff, /-export class AuthService/);
+  const autoDenied = await f.post('/execute', { ...delCall, approvalId: delPreview.approvalId, isAuto: true });
+  assert.equal(autoDenied.ok, false);
+  assert.match(autoDenied.error, /persetujuan manual/);
+  const deleted = await f.post('/execute', { ...delCall, approvalId: delPreview.approvalId });
+  assert.equal(deleted.ok, true);
+  assert.equal(fs.existsSync(path.join(f.root, 'mod.js')), false);
+  const restored = await f.post('/undo', { undoId: deleted.undoId, context: f.call('delete_file', { filePath: 'mod.js' }).context });
+  assert.equal(restored.ok, true);
+  assert.equal(restored.restored, true);
+  assert.equal(fs.existsSync(path.join(f.root, 'mod.js')), true);
+});
+
+test('POST /command-output streams redacted live output during active run_command and clears on finish', async t => {
+  const f = await fixture(t);
+  await f.post('/config', { toolchains: ['node'] });
+  fs.writeFileSync(path.join(f.root, 'slow.mjs'), 'console.log("STEP1 Bearer secretToken123"); setTimeout(() => { console.log("DONE"); }, 350);\n');
+  const reqCall = f.call('run_command', { command: 'node', args: ['slow.mjs'] }, 'stream-1');
+  const execPromise = f.post('/execute', reqCall);
+  let seen = null;
+  for (let i = 0; i < 10; i++) {
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const tailRes = await f.post('/command-output', { context: reqCall.context });
+    if (tailRes.running && tailRes.output.includes('STEP1')) { seen = tailRes; break; }
+  }
+  assert.ok(seen, 'expected live stream output while running');
+  assert.doesNotMatch(seen.output, /secretToken123/);
+  assert.match(seen.output, /\[redacted\]/);
+  const finished = await execPromise;
+  assert.equal(finished.ok, true);
+  const afterRes = await f.post('/command-output', { context: reqCall.context });
+  assert.equal(afterRes.running, false);
+  assert.equal(afterRes.output, '');
+});
+
+
+
 
 
 

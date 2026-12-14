@@ -20,6 +20,7 @@ ZT.target = (call) => {
     const names = Array.isArray(args.files) ? args.files.map(f => f?.filePath).filter(Boolean) : [];
     return names.length ? `${names.slice(0, 3).join(', ')}${names.length > 3 ? ` (+${names.length - 3})` : ''}` : 'Beberapa file';
   }
+  if (call.tool === 'move_file') return args.filePath && args.targetPath ? `${args.filePath} → ${args.targetPath}` : args.filePath || '.';
   return args.filePath || (call.tool === 'search_text' ? `${args.query} (${args.dir || '.'})` : args.dir || '.');
 };
 ZT.HANDOFF_MODES = {
