@@ -3,6 +3,7 @@ import '../extension/core/redaction.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
@@ -13,20 +14,21 @@ import { commands, TOOLCHAINS } from './lib/commands.mjs';
 import { clip, runReadTool } from './lib/file-tools.mjs';
 
 const MCP_TOOLS = [
-  { name: 'list_files', description: 'List workspace files and folders respecting jail and secret filters.', inputSchema: { type: 'object', properties: { dir: { type: 'string' }, depth: { type: 'integer' }, limit: { type: 'integer' }, offset: { type: 'integer' } } } },
-  { name: 'read_file', description: 'Read a UTF-8 workspace file page (~100 lines / ~2150 chars) with SHA256.', inputSchema: { type: 'object', required: ['filePath'], properties: { filePath: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' }, numbered: { type: 'boolean' }, knownHash: { type: 'string' } } } },
-  { name: 'read_files', description: 'Read up to 10 workspace files with per-page budget.', inputSchema: { type: 'object', required: ['files'], properties: { files: { type: 'array', items: { type: 'object', required: ['filePath'], properties: { filePath: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' }, numbered: { type: 'boolean' }, knownHash: { type: 'string' } } } } } } },
-  { name: 'file_outline', description: 'Extract compact symbol/heading outline with line numbers.', inputSchema: { type: 'object', required: ['filePath'], properties: { filePath: { type: 'string' }, limit: { type: 'integer' }, offset: { type: 'integer' } } } },
-  { name: 'search_text', description: 'Search workspace text with optional extensions filter and paging.', inputSchema: { type: 'object', required: ['query'], properties: { query: { type: 'string' }, dir: { type: 'string' }, extensions: { type: 'array', items: { type: 'string' } }, caseSensitive: { type: 'boolean' }, limit: { type: 'integer' }, offset: { type: 'integer' } } } },
-  { name: 'list_skills', description: 'List available local SKILL.md metadata.', inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'integer' }, offset: { type: 'integer' } } } },
-  { name: 'read_skill', description: 'Read a local skill file by catalog skillId.', inputSchema: { type: 'object', required: ['skillId'], properties: { skillId: { type: 'string' }, path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' }, knownHash: { type: 'string' } } } },
-  { name: 'read_progress', description: 'Read shared workspace progress journal.', inputSchema: { type: 'object', properties: { sinceCursor: { type: 'object' } } } },
-  { name: 'update_progress', description: 'Record workspace summary/decisions/next steps with CAS baseCursor.', inputSchema: { type: 'object', required: ['baseCursor', 'summary'], properties: { baseCursor: { type: 'object' }, summary: { type: 'string' }, goal: { type: 'string' }, decisions: { type: 'array', items: { type: 'string' } }, next: { type: 'array', items: { type: 'string' } } } } },
-  { name: 'patch_file', description: 'Patch an existing file guarded by expectedHash (supports dryRun).', inputSchema: { type: 'object', required: ['filePath', 'expectedHash'], properties: { filePath: { type: 'string' }, expectedHash: { type: 'string' }, oldText: { type: 'string' }, newText: { type: 'string' }, edits: { type: 'array', items: { type: 'object' } }, dryRun: { type: 'boolean' } } } },
-  { name: 'write_file', description: 'Create/overwrite a file guarded by expectedHash ("missing" for new file).', inputSchema: { type: 'object', required: ['filePath', 'content', 'expectedHash'], properties: { filePath: { type: 'string' }, content: { type: 'string' }, expectedHash: { type: 'string' }, dryRun: { type: 'boolean' } } } },
-  { name: 'move_file', description: 'Move/rename a workspace file guarded by expectedHash.', inputSchema: { type: 'object', required: ['filePath', 'targetPath', 'expectedHash'], properties: { filePath: { type: 'string' }, targetPath: { type: 'string' }, expectedHash: { type: 'string' }, targetExpectedHash: { type: 'string' }, dryRun: { type: 'boolean' } } } },
-  { name: 'delete_file', description: 'Delete a workspace file guarded by expectedHash.', inputSchema: { type: 'object', required: ['filePath', 'expectedHash'], properties: { filePath: { type: 'string' }, expectedHash: { type: 'string' }, dryRun: { type: 'boolean' } } } },
-  { name: 'run_command', description: 'Run an allowlisted command (git/ls + enabled toolchains) with output redaction.', inputSchema: { type: 'object', required: ['command'], properties: { command: { type: 'string' }, args: { type: 'array', items: { type: 'string' } } } } },
+  { name: 'list_files', description: 'List workspace files and folders respecting jail and secret filters.', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, inputSchema: { type: 'object', properties: { dir: { type: 'string' }, depth: { type: 'integer' }, limit: { type: 'integer' }, offset: { type: 'integer' } } } },
+  { name: 'read_file', description: 'Read a UTF-8 workspace file page (~100 lines / ~2150 chars) with SHA256.', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, inputSchema: { type: 'object', required: ['filePath'], properties: { filePath: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' }, numbered: { type: 'boolean' }, knownHash: { type: 'string' } } } },
+  { name: 'read_files', description: 'Read up to 10 workspace files with per-page budget.', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, inputSchema: { type: 'object', required: ['files'], properties: { files: { type: 'array', items: { type: 'object', required: ['filePath'], properties: { filePath: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' }, numbered: { type: 'boolean' }, knownHash: { type: 'string' } } } } } } },
+  { name: 'file_outline', description: 'Extract compact symbol/heading outline with line numbers.', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, inputSchema: { type: 'object', required: ['filePath'], properties: { filePath: { type: 'string' }, limit: { type: 'integer' }, offset: { type: 'integer' } } } },
+  { name: 'search_text', description: 'Search workspace text with optional extensions, excludeDirs, safe regex, and paging.', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, inputSchema: { type: 'object', required: ['query'], properties: { query: { type: 'string' }, dir: { type: 'string' }, extensions: { type: 'array', items: { type: 'string' } }, excludeDirs: { type: 'array', items: { type: 'string' } }, regex: { type: 'boolean' }, caseSensitive: { type: 'boolean' }, limit: { type: 'integer' }, offset: { type: 'integer' } } } },
+  { name: 'list_skills', description: 'List available local SKILL.md metadata.', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'integer' }, offset: { type: 'integer' } } } },
+  { name: 'read_skill', description: 'Read a local skill file by catalog skillId.', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, inputSchema: { type: 'object', required: ['skillId'], properties: { skillId: { type: 'string' }, path: { type: 'string' }, startLine: { type: 'integer' }, endLine: { type: 'integer' }, knownHash: { type: 'string' } } } },
+  { name: 'read_progress', description: 'Read shared workspace progress journal.', annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true }, inputSchema: { type: 'object', properties: { sinceCursor: { type: 'object' } } } },
+  { name: 'update_progress', description: 'Record workspace summary/decisions/next steps with CAS baseCursor.', annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }, inputSchema: { type: 'object', required: ['baseCursor', 'summary'], properties: { baseCursor: { type: 'object' }, summary: { type: 'string' }, goal: { type: 'string' }, decisions: { type: 'array', items: { type: 'string' } }, next: { type: 'array', items: { type: 'string' } } } } },
+  { name: 'patch_file', description: 'Patch an existing file guarded by expectedHash (supports dryRun).', annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }, inputSchema: { type: 'object', required: ['filePath', 'expectedHash'], properties: { filePath: { type: 'string' }, expectedHash: { type: 'string' }, oldText: { type: 'string' }, newText: { type: 'string' }, edits: { type: 'array', items: { type: 'object' } }, dryRun: { type: 'boolean' } } } },
+  { name: 'write_file', description: 'Create/overwrite a file guarded by expectedHash ("missing" for new file).', annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }, inputSchema: { type: 'object', required: ['filePath', 'content', 'expectedHash'], properties: { filePath: { type: 'string' }, content: { type: 'string' }, expectedHash: { type: 'string' }, dryRun: { type: 'boolean' } } } },
+  { name: 'move_file', description: 'Move/rename a workspace file guarded by expectedHash (dryRun in read-only mode).', annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }, inputSchema: { type: 'object', required: ['filePath', 'targetPath', 'expectedHash'], properties: { filePath: { type: 'string' }, targetPath: { type: 'string' }, expectedHash: { type: 'string' }, targetExpectedHash: { type: 'string' }, dryRun: { type: 'boolean' } } } },
+  { name: 'delete_file', description: 'Delete a workspace file guarded by expectedHash (dryRun in read-only mode).', annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }, inputSchema: { type: 'object', required: ['filePath', 'expectedHash'], properties: { filePath: { type: 'string' }, expectedHash: { type: 'string' }, dryRun: { type: 'boolean' } } } },
+  { name: 'undo_edit', description: 'Rollback a previous MCP file edit by undoId when the target hash still matches.', annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }, inputSchema: { type: 'object', required: ['undoId'], properties: { undoId: { type: 'string' } } } },
+  { name: 'run_command', description: 'Run an allowlisted command (git/ls + enabled toolchains) with output redaction.', annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }, inputSchema: { type: 'object', required: ['command'], properties: { command: { type: 'string' }, args: { type: 'array', items: { type: 'string' } } } } },
 ];
 
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -51,6 +53,8 @@ export function createMcpServer({
   const progress = workspaceProgress(ws.id, { directory: progressDirectory, owner: serverId });
   let tail = Promise.resolve();
   let seq = 0;
+  const undos = [];
+  let undoBytes = 0;
   const ctx = () => ({ provider: 'mcp', conversationId: serverId, requestId: `mcp-${++seq}` });
   const audit = (event, detail) => log(`[${new Date().toISOString()}] ${event} ${JSON.stringify(detail)}`);
 
@@ -69,6 +73,29 @@ export function createMcpServer({
       if (!res.ok) throw new Error(res.error || 'update_progress ditolak (periksa baseCursor).');
       return JSON.stringify(res);
     }
+    if (name === 'undo_edit') {
+      if (!allowEdit) throw new Error('MCP server dalam mode read-only. Jalankan dengan --allow-edit untuk undo_edit.');
+      if (typeof args.undoId !== 'string' || !args.undoId) throw new Error('undoId wajib diisi.');
+      const c = ctx();
+      const job = tail.then(async () => {
+        const idx = undos.findIndex(entry => entry.undoId === args.undoId);
+        if (idx < 0) throw new Error('Data rollback tidak ditemukan atau sudah dipakai.');
+        const entry = undos[idx];
+        progress.record(c, { tool: 'undo_edit', target: entry.filePath.slice(0, 300), status: 'running', requestId: c.requestId });
+        try {
+          ws.rollback(entry);
+          undos.splice(idx, 1); undoBytes -= entry.bytes;
+          const cursor = progress.finish(c, c.requestId, { status: 'ok', fileHash: entry.baseHash });
+          audit('MCP_UNDO_OK', { filePath: entry.filePath, undoId: entry.undoId });
+          return `Berhasil undo_edit: ${entry.filePath}${entry.targetPath ? ` <- ${entry.targetPath}` : ''}\nSHA256: ${entry.baseHash}\nCursor: ${JSON.stringify(cursor)}`;
+        } catch (err) {
+          try { progress.finish(c, c.requestId, { status: 'uncertain' }); } catch { /* ignore */ }
+          throw err;
+        }
+      });
+      tail = job.catch(() => {});
+      return job;
+    }
     if (MUTATIONS.has(name)) {
       if (typeof args.filePath !== 'string' || !args.filePath) throw new Error('filePath wajib diisi.');
       if (!args.dryRun && !allowEdit) throw new Error('MCP server dalam mode read-only. Jalankan dengan --allow-edit atau gunakan dryRun=true.');
@@ -84,9 +111,18 @@ export function createMcpServer({
         progress.record(c, { tool: name, target: (name === 'move_file' ? `${args.filePath} -> ${args.targetPath}` : args.filePath).slice(0, 300), status: 'running', requestId: c.requestId });
         try {
           ws.apply(plan);
+          let undoLine = '';
+          const beforeBytes = Buffer.byteLength(plan.before || '') + Buffer.byteLength(plan.destBefore || '');
+          if (beforeBytes <= 1024 * 1024) {
+            const undoId = crypto.randomUUID();
+            undos.push({ undoId, op: plan.op, filePath: args.filePath, targetPath: args.targetPath || null, target: plan.target, before: plan.before, baseHash: plan.baseHash, newHash: plan.newHash, destBaseHash: plan.destBaseHash, destBefore: plan.destBefore, bytes: beforeBytes });
+            undoBytes += beforeBytes;
+            while (undos.length > 20 || undoBytes > 2 * 1024 * 1024) undoBytes -= undos.shift().bytes;
+            undoLine = `\nUndo ID: ${undoId}`;
+          }
           const cursor = progress.finish(c, c.requestId, { status: 'ok', fileHash: plan.newHash });
           audit('MCP_EDIT_OK', { tool: name, filePath: args.filePath });
-          return `Berhasil ${name}: ${args.filePath}${name === 'move_file' ? ` -> ${args.targetPath}` : ''}\nSHA256: ${plan.newHash}\nCursor: ${JSON.stringify(cursor)}`;
+          return `Berhasil ${name}: ${args.filePath}${name === 'move_file' ? ` -> ${args.targetPath}` : ''}\nSHA256: ${plan.newHash}${undoLine}\nCursor: ${JSON.stringify(cursor)}`;
         } catch (err) {
           try { progress.finish(c, c.requestId, { status: 'uncertain' }); } catch { /* ignore */ }
           throw err;
@@ -167,12 +203,77 @@ export function createMcpServer({
   };
 }
 
+export function createMcpHttpHandler(mcp, { token = null, expectedHost = null } = {}) {
+  const tokenBuf = token ? Buffer.from(`Bearer ${token}`) : null;
+  const MAX_HTTP_BODY = 2 * 1024 * 1024;
+  function send(res, code, body) {
+    if (res.destroyed || res.writableEnded) return;
+    const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+    if (body === null) { res.writeHead(code, headers); res.end(); return; }
+    res.writeHead(code, { ...headers, 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(body));
+  }
+  return async (req, res) => {
+    try {
+      const host = String(req.headers.host || '');
+      const port = expectedHost?.();
+      if ((port && host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) || req.headers.origin) {
+        return send(res, 403, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Host/Origin ditolak.' } });
+      }
+      if (tokenBuf) {
+        const auth = Buffer.from(req.headers.authorization || '');
+        if (auth.length !== tokenBuf.length || !crypto.timingSafeEqual(auth, tokenBuf)) {
+          return send(res, 401, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Token tidak valid.' } });
+        }
+      }
+      if (req.url !== '/mcp' && req.url !== '/') {
+        return send(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32601, message: 'Endpoint tidak ditemukan.' } });
+      }
+      if (req.method !== 'POST') {
+        res.setHeader('Allow', 'POST');
+        return send(res, 405, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Gunakan POST.' } });
+      }
+      let size = 0, chunks = [];
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > MAX_HTTP_BODY) { send(res, 413, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Payload melebihi 2 MB.' } }); req.resume(); return; }
+        chunks.push(chunk);
+      }
+      let msg;
+      try { msg = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'); }
+      catch { return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
+      const reply = await mcp.handleMessage(msg);
+      return reply === null ? send(res, 202, null) : send(res, 200, reply);
+    } catch (err) {
+      return send(res, 500, { jsonrpc: '2.0', id: null, error: { code: -32603, message: err.message } });
+    }
+  };
+}
+
+export function startMcpHttp({ mcp, port = 0, token = crypto.randomBytes(24).toString('hex') } = {}) {
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('--http-port harus 0-65535.');
+  let server;
+  const handler = createMcpHttpHandler(mcp, { token, expectedHost: () => server?.address()?.port });
+  server = http.createServer(handler);
+  server.requestTimeout = 30000;
+  server.headersTimeout = 5000;
+  return {
+    token,
+    server,
+    listen: () => new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve({ port: server.address().port, url: `http://127.0.0.1:${server.address().port}/mcp`, token }); });
+    }),
+    close: async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); },
+  };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const get = (flag, fallback = null) => { const i = process.argv.indexOf(flag); return i < 0 ? fallback : process.argv[i + 1]; };
-  let mcp;
+  let mcp, httpSrv;
   try {
     const root = get('--workspace');
-    if (!root) throw new Error('Usage: node server/mcp.mjs --workspace <PATH> [--allow-edit] [--toolchain node,python,go,gradle] [--git-write] [--docker IMAGE] [--command-timeout 30000] [--skills-dir PATH]');
+    if (!root) throw new Error('Usage: node server/mcp.mjs --workspace <PATH> [--allow-edit] [--toolchain node,python,go,gradle] [--git-write] [--docker IMAGE] [--command-timeout 30000] [--skills-dir PATH] [--http-port PORT]');
     const workspacePath = root.replace(/^~(?=$|[/\\])/, os.homedir());
     const extraSkills = [];
     for (let i = 2; i < process.argv.length; i++) if (process.argv[i] === '--skills-dir') {
@@ -192,6 +293,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       log: line => process.stderr.write(`${line}\n`),
     });
     await mcp.preflight();
+    const httpPortRaw = get('--http-port');
+    if (httpPortRaw !== null) {
+      const parsedPort = Number(httpPortRaw);
+      httpSrv = startMcpHttp({ mcp, port: parsedPort });
+      const info = await httpSrv.listen();
+      process.stderr.write(`MCP HTTP: ${info.url} (Authorization: Bearer ${info.token})\n`);
+    }
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     const write = obj => { if (obj) process.stdout.write(`${JSON.stringify(obj)}\n`); };
     rl.on('line', line => {
@@ -202,11 +310,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       mcp.handleMessage(msg).then(write, err => write({ jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32603, message: err.message } }));
     });
     let stopping = false;
-    const stop = async () => { if (stopping) return; stopping = true; rl.close(); await mcp.close(); };
+    const stop = async () => { if (stopping) return; stopping = true; rl.close(); if (httpSrv) await httpSrv.close(); await mcp.close(); };
     rl.once('close', stop);
     process.once('SIGTERM', stop);
     process.once('SIGINT', stop);
   } catch (err) {
+    if (httpSrv) await httpSrv.close().catch(() => {});
     if (mcp) await mcp.close().catch(() => {});
     process.stderr.write(`${err.message}\n`);
     process.exitCode = 1;

@@ -95,7 +95,8 @@ export function runReadTool(ws, tool, args) {
   } else if (tool === 'search_text') {
     if (typeof args.query !== 'string' || args.query.length < 2) throw new Error('Query minimal dua karakter.');
     if (args.caseSensitive !== undefined && typeof args.caseSensitive !== 'boolean') throw new Error('caseSensitive harus boolean.');
-    let exts = null;
+    if (args.regex !== undefined && typeof args.regex !== 'boolean') throw new Error('regex harus boolean.');
+    let exts = null, excludeDirs = null, matcher = null;
     if (args.extensions !== undefined) {
       if (!Array.isArray(args.extensions) || args.extensions.length < 1 || args.extensions.length > 20
         || args.extensions.some(e => typeof e !== 'string' || !/^\.?[a-zA-Z0-9_-]{1,20}$/.test(e))) {
@@ -103,19 +104,42 @@ export function runReadTool(ws, tool, args) {
       }
       exts = new Set(args.extensions.map(e => (e.startsWith('.') ? e : `.${e}`).toLowerCase()));
     }
+    if (args.excludeDirs !== undefined) {
+      if (!Array.isArray(args.excludeDirs) || args.excludeDirs.length > 20
+        || args.excludeDirs.some(d => typeof d !== 'string' || !d.trim() || d.length > 80 || d.includes('..'))) {
+        throw new Error('excludeDirs harus array maksimal 20 nama/awalan direktori yang aman.');
+      }
+      excludeDirs = args.excludeDirs.map(d => d.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean);
+    }
+    if (args.regex) {
+      if (args.query.length > 120) throw new Error('Pola regex maksimal 120 karakter.');
+      if (/\\[1-9]|(?:\(\?[<!=])|\([^)]*[+*][^)]*\)[+*{]/.test(args.query)) {
+        throw new Error('Pola regex tidak diizinkan (hindari backreference, lookbehind, atau nested quantifier).');
+      }
+      let compiled;
+      try { compiled = new RegExp(args.query, args.caseSensitive ? '' : 'i'); }
+      catch { throw new Error('Pola regex tidak valid.'); }
+      matcher = (line) => compiled.test(line);
+    }
     const bounds = pageBounds(args, 20, 100), targetCount = bounds.offset + bounds.limit + 1;
     const results = [], query = args.caseSensitive ? args.query : args.query.toLowerCase();
     const entries = ws.walk(args.dir || '.', { depth: 30, limit: 10000 });
     for (const entry of entries) {
       if (entry.directory) continue;
+      if (excludeDirs?.length) {
+        const segs = entry.relative.split('/');
+        if (excludeDirs.some(ex => entry.relative.startsWith(`${ex}/`) || segs.slice(0, -1).includes(ex))) continue;
+      }
       if (exts && !exts.has(path.extname(entry.relative).toLowerCase())) continue;
       let text;
       try { text = ws.read(entry.full, 256 * 1024); } catch { continue; }
-      const haystack = args.caseSensitive ? text : text.toLowerCase();
-      if (!haystack.includes(query)) continue;
-      const lines = text.split(/\r?\n/), needles = args.caseSensitive ? lines : haystack.split(/\r?\n/);
+      if (!matcher) {
+        const haystack = args.caseSensitive ? text : text.toLowerCase();
+        if (!haystack.includes(query)) continue;
+      }
+      const lines = text.split(/\r?\n/), needles = matcher || args.caseSensitive ? lines : text.toLowerCase().split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
-        if (needles[i].includes(query)) {
+        if (matcher ? matcher(lines[i]) : needles[i].includes(query)) {
           const trimmed = lines[i].trim();
           results.push(`${entry.relative}:${i + 1}: ${trimmed.slice(0, 220)}${trimmed.length > 220 ? '…' : ''}`);
           if (results.length >= targetCount) break;

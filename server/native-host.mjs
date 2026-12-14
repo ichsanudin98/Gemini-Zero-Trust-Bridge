@@ -3,13 +3,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const NATIVE_HOST_NAME = 'com.zerotrustbridge.host';
 const MAX_MESSAGE_BYTES = 1024 * 1024;
 const SERVER_ENTRY = fileURLToPath(new URL('./server.mjs', import.meta.url));
 const HOST_ENTRY = fileURLToPath(import.meta.url);
+const DEFAULT_STATE_DIR = path.join(os.homedir(), '.local', 'state', 'zero-trust-bridge');
 
 export function encodeNativeMessage(obj) {
   const payload = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -37,6 +39,32 @@ export function createNativeReader(onMessage) {
   };
 }
 
+function pidStore(stateDir = DEFAULT_STATE_DIR) {
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const root = fs.realpathSync(stateDir);
+  const file = path.join(root, 'native-pids.json');
+  const read = () => {
+    if (!fs.existsSync(file)) return {};
+    if (fs.lstatSync(file).isSymbolicLink() || fs.statSync(file).nlink !== 1) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch { return {}; }
+  };
+  const write = next => {
+    if (fs.existsSync(file) && (fs.lstatSync(file).isSymbolicLink() || fs.statSync(file).nlink !== 1)) return;
+    const temp = `${file}.${crypto.randomUUID()}.tmp`;
+    const fd = fs.openSync(temp, 'wx', 0o600);
+    try { fs.writeFileSync(fd, JSON.stringify(next)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    try { fs.renameSync(temp, file); } catch (err) { fs.rmSync(temp, { force: true }); throw err; }
+  };
+  return {
+    record(port, info) { const cur = read(); cur[String(port)] = info; write(cur); },
+    get(port) { return read()[String(port)] || null; },
+    remove(port) { const cur = read(); if (Object.hasOwn(cur, String(port))) { delete cur[String(port)]; write(cur); } },
+  };
+}
+
 function findAvailablePort(preferred = 43110) {
   const tryPort = port => new Promise(resolve => {
     const srv = net.createServer();
@@ -58,7 +86,7 @@ function findAvailablePort(preferred = 43110) {
   })();
 }
 
-export async function launchWorkspaceServer({ workspacePath, extensionId, port, dockerImage, commandTimeout, spawnFn = spawn } = {}) {
+export async function launchWorkspaceServer({ workspacePath, extensionId, port, dockerImage, commandTimeout, stateDir = DEFAULT_STATE_DIR, spawnFn = spawn } = {}) {
   if (!/^[a-p]{32}$/.test(String(extensionId || ''))) throw new Error('Extension ID tidak valid.');
   if (typeof workspacePath !== 'string' || !workspacePath.trim()) throw new Error('Path workspace wajib diisi.');
   const expanded = workspacePath.trim().replace(/^~(?=$|[/\\])/, os.homedir());
@@ -94,10 +122,12 @@ export async function launchWorkspaceServer({ workspacePath, extensionId, port, 
       stdout += chunk.toString('utf8');
       const match = /Koneksi\s*:\s*ztbridge:v1:(\d+):([a-f0-9]{64})/.exec(stdout);
       if (!match) return;
+      const boundPort = Number(match[1]);
+      try { pidStore(stateDir).record(boundPort, { pid: child.pid, workspace: realWorkspace, startedAt: Date.now() }); } catch { /* tracking best-effort */ }
       child.stdout.destroy();
       child.stderr.destroy();
       child.unref();
-      finish(resolve, { ok: true, port: Number(match[1]), token: match[2], workspace: path.basename(realWorkspace), pid: child.pid });
+      finish(resolve, { ok: true, port: boundPort, token: match[2], workspace: path.basename(realWorkspace), pid: child.pid });
     });
     child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
     child.once('error', err => finish(reject, err));
@@ -105,6 +135,40 @@ export async function launchWorkspaceServer({ workspacePath, extensionId, port, 
       finish(reject, new Error(stderr.trim() || stdout.trim() || `Server berhenti lebih awal (exit ${code}).`));
     });
   });
+}
+
+export async function stopWorkspaceServer({ port, stateDir = DEFAULT_STATE_DIR } = {}) {
+  const numPort = Number(port);
+  if (!Number.isInteger(numPort) || numPort < 1024 || numPort > 65535) throw new Error('Port tidak valid.');
+  const store = pidStore(stateDir);
+  const entry = store.get(numPort);
+  if (!entry || !Number.isInteger(entry.pid) || entry.pid < 1) {
+    throw new Error(`Port ${numPort} tidak tercatat dijalankan oleh launcher ekstensi. Hentikan dari terminal jika masih berjalan.`);
+  }
+  let alive = true;
+  try { process.kill(entry.pid, 0); } catch (err) { if (err.code === 'ESRCH') alive = false; }
+  if (!alive) {
+    store.remove(numPort);
+    return { ok: true, port: numPort, alreadyStopped: true, stopped: false };
+  }
+  if (process.platform !== 'win32') {
+    const check = spawnSync('ps', ['-p', String(entry.pid), '-o', 'args='], { encoding: 'utf8' });
+    if (check.status === 0 && !String(check.stdout || '').includes(SERVER_ENTRY)) {
+      store.remove(numPort);
+      throw new Error('PID server berubah; hentikan manual di terminal.');
+    }
+  }
+  process.kill(entry.pid, 'SIGTERM');
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    try { process.kill(entry.pid, 0); } catch (err) { if (err.code === 'ESRCH') { alive = false; break; } }
+  }
+  if (alive) {
+    try { process.kill(entry.pid, 'SIGKILL'); } catch { /* ignore */ }
+  }
+  store.remove(numPort);
+  return { ok: true, port: numPort, pid: entry.pid, stopped: true };
 }
 
 export function buildManifest({ extensionIds, hostPath = HOST_ENTRY } = {}) {
@@ -119,14 +183,47 @@ export function buildManifest({ extensionIds, hostPath = HOST_ENTRY } = {}) {
   };
 }
 
-export function installNativeManifest({ extensionIds, configHome = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), hostPath = HOST_ENTRY } = {}) {
-  fs.chmodSync(hostPath, 0o755);
-  const manifest = buildManifest({ extensionIds, hostPath });
-  const browsers = ['google-chrome', 'chromium', 'BraveSoftware/Brave-Browser', 'microsoft-edge'];
+export function installNativeManifest({
+  extensionIds,
+  configHome,
+  hostPath = HOST_ENTRY,
+  platform = process.platform,
+  writeRegistry = platform === 'win32',
+} = {}) {
+  if (platform !== 'win32') fs.chmodSync(hostPath, 0o755);
   const written = [];
+  if (platform === 'win32') {
+    const baseDir = configHome || process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const targetDir = path.join(baseDir, 'ZeroTrustBridge');
+    fs.mkdirSync(targetDir, { recursive: true });
+    const cmdPath = path.join(targetDir, 'native-host-launcher.cmd');
+    fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${hostPath}" %*\r\n`);
+    const manifest = buildManifest({ extensionIds, hostPath: cmdPath });
+    const manifestFile = path.join(targetDir, `${NATIVE_HOST_NAME}.json`);
+    fs.writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
+    written.push(cmdPath, manifestFile);
+    if (writeRegistry) {
+      for (const key of [
+        `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+        `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+      ]) {
+        spawnSync('reg', ['add', key, '/ve', '/t', 'REG_SZ', '/d', manifestFile, '/f'], { encoding: 'utf8' });
+      }
+    }
+    return { manifest, written };
+  }
+  const manifest = buildManifest({ extensionIds, hostPath });
+  const home = os.homedir();
+  const root = configHome || (platform === 'darwin'
+    ? path.join(home, 'Library', 'Application Support')
+    : process.env.XDG_CONFIG_HOME || path.join(home, '.config'));
+  const browsers = platform === 'darwin'
+    ? ['Google/Chrome', 'Chromium', 'BraveSoftware/Brave-Browser', 'Microsoft Edge']
+    : ['google-chrome', 'chromium', 'BraveSoftware/Brave-Browser', 'microsoft-edge'];
+  const alwaysWrite = platform === 'darwin' ? new Set(['Google/Chrome', 'Chromium']) : new Set(['google-chrome', 'chromium']);
   for (const browser of browsers) {
-    const browserDir = path.join(configHome, browser);
-    if (browser !== 'google-chrome' && browser !== 'chromium' && !fs.existsSync(browserDir)) continue;
+    const browserDir = path.join(root, browser);
+    if (!alwaysWrite.has(browser) && !fs.existsSync(browserDir)) continue;
     const targetDir = path.join(browserDir, 'NativeMessagingHosts');
     fs.mkdirSync(targetDir, { recursive: true, mode: 0o755 });
     const file = path.join(targetDir, `${NATIVE_HOST_NAME}.json`);
@@ -166,6 +263,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
             dockerImage: msg.dockerImage,
             commandTimeout: msg.commandTimeout ? Number(msg.commandTimeout) : undefined,
           });
+          reply(result);
+          process.exit(0);
+        }
+        if (msg?.action === 'stop') {
+          const result = await stopWorkspaceServer({ port: msg.port });
           reply(result);
           process.exit(0);
         }

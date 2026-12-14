@@ -308,5 +308,29 @@ test('background streams command tail, refuses auto delete_file, and supports na
   assert.equal(stream.ok, true);
   assert.equal(stream.output, 'stream-ok');
   assert.equal(h.calls.at(-1).url.endsWith('/command-output'), true);
+
+  h.intercept(async (url, body) => {
+    if (url.endsWith('/bootstrap')) return { ok: true, workspace: 'demo', branch: 'mcpkit', topEntries: ['README.md'], dirtyCount: 1 };
+    if (url.endsWith('/config')) return { ...h.calls, ok: true, workspace: 'demo', workspaceId: 'workspace', serverId: 'server', profile: 'strict', toolchains: [], commandTimeout: body.commandTimeout };
+    return null;
+  });
+  const boot = await h.send({ type: 'GET_BOOTSTRAP', context: c }, h.sender(1));
+  assert.equal(boot.ok, true);
+  assert.equal(boot.branch, 'mcpkit');
+
+  const cfg = await h.send({ type: 'UPDATE_CONFIG', port: 43111, commandTimeout: 120000 });
+  assert.equal(cfg.commandTimeout, 120000);
+
+  const localStop = persistentHarness({}, async (host, payload) => {
+    assert.equal(host, 'com.zerotrustbridge.host');
+    return payload.action === 'launch'
+      ? { ok: true, port: 43112, token: 'd'.repeat(64), workspace: 'demo' }
+      : { ok: true, stopped: true, pid: 99999 };
+  });
+  await localStop.send({ type: 'LAUNCH_NATIVE', workspacePath: '/tmp/demo', bindTabId: 1 });
+  const stopped = await localStop.send({ type: 'STOP_NATIVE', port: 43112 });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.stopped, true);
+  assert.equal((await localStop.state(1)).bound, false);
 });
 

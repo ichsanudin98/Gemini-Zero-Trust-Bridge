@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createMcpServer } from '../server/mcp.mjs';
+import { createMcpServer, startMcpHttp } from '../server/mcp.mjs';
 
 test('MCP server supports initialize, tools/list, read/outline, dryRun, and read-only guard', async t => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'zt-mcp-'));
@@ -85,4 +86,54 @@ test('MCP stdio entrypoint responds to NDJSON requests and closes cleanly on EOF
   assert.equal(responses.length, 2);
   assert.equal(responses[0].id, 1);
   assert.match(responses[1].result.content[0].text, /world/);
+});
+
+test('MCP exposes annotations, supports undo_edit and regex search, and serves authenticated loopback HTTP', async t => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'zt-mcp-http-'));
+  const root = path.join(temp, 'project'), stateDir = path.join(temp, 'state');
+  fs.mkdirSync(path.join(root, 'skipme'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'main.js'), 'const ver = 1;\n');
+  fs.writeFileSync(path.join(root, 'skipme', 'ignored.js'), 'const ver = 1;\n');
+  const mcp = createMcpServer({ workspacePath: root, progressDirectory: stateDir, allowEdit: true });
+  const httpSrv = startMcpHttp({ mcp, port: 0 });
+  const info = await httpSrv.listen();
+  t.after(async () => {
+    await httpSrv.close().catch(() => {});
+    await mcp.close().catch(() => {});
+    fs.rmSync(temp, { recursive: true, force: true });
+  });
+
+  const post = (body, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request(info.url, { method: 'POST', headers: { Authorization: `Bearer ${info.token}`, 'Content-Type': 'application/json', ...headers } }, res => {
+      let data = ''; res.on('data', c => data += c); res.on('end', () => resolve({ status: res.statusCode, body: data ? JSON.parse(data) : null }));
+    });
+    req.on('error', reject); req.end(JSON.stringify(body));
+  });
+
+  const unauth = await post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { Authorization: 'Bearer wrong' });
+  assert.equal(unauth.status, 401);
+  const badOrigin = await post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { Origin: 'https://evil.test' });
+  assert.equal(badOrigin.status, 403);
+
+  const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.equal(list.status, 200);
+  const readTool = list.body.result.tools.find(tool => tool.name === 'read_file');
+  const delTool = list.body.result.tools.find(tool => tool.name === 'delete_file');
+  assert.equal(readTool.annotations?.readOnlyHint, true);
+  assert.equal(delTool.annotations?.destructiveHint, true);
+
+  const regexRes = await post({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'search_text', arguments: { query: 'ver\\s*=\\s*1', regex: true, excludeDirs: ['skipme'] } } });
+  assert.match(regexRes.body.result.content[0].text, /main\.js:1:/);
+  assert.doesNotMatch(regexRes.body.result.content[0].text, /skipme\/ignored\.js/);
+
+  const readRes = await post({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'read_file', arguments: { filePath: 'main.js' } } });
+  const h = /SHA256:([a-f0-9]{64})/.exec(readRes.body.result.content[0].text)[1];
+  const edited = await post({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'patch_file', arguments: { filePath: 'main.js', oldText: 'ver = 1', newText: 'ver = 2', expectedHash: h } } });
+  const undoId = /Undo ID: ([^\s]+)/.exec(edited.body.result.content[0].text)?.[1];
+  assert.ok(undoId, 'missing Undo ID in MCP edit output');
+  assert.match(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), /ver = 2/);
+
+  const undone = await post({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'undo_edit', arguments: { undoId } } });
+  assert.equal(undone.body.result.isError, undefined);
+  assert.match(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), /ver = 1/);
 });

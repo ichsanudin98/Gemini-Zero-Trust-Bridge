@@ -7,7 +7,7 @@ import http from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { createBridge } from '../server/server.mjs';
 import { hash } from '../server/lib/workspace.mjs';
-import { run } from '../server/lib/commands.mjs';
+import { run, resolveToolchainPath } from '../server/lib/commands.mjs';
 
 async function fixture(t, options = {}) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'zt-test-')), root = path.join(temp, 'project');
@@ -565,6 +565,75 @@ test('POST /command-output streams redacted live output during active run_comman
   const afterRes = await f.post('/command-output', { context: reqCall.context });
   assert.equal(afterRes.running, false);
   assert.equal(afterRes.output, '');
+});
+
+test('resolveToolchainPath discovers version-manager bins, /bootstrap summarizes git/files, commandTimeout persists, and search_text supports safe regex + excludeDirs', async t => {
+  const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zt-path-'));
+  t.after(() => fs.rmSync(fakeHome, { recursive: true, force: true }));
+  const nvmV20 = path.join(fakeHome, '.nvm', 'versions', 'node', 'v20.11.0', 'bin');
+  const nvmV22 = path.join(fakeHome, '.nvm', 'versions', 'node', 'v22.2.0', 'bin');
+  const localBin = path.join(fakeHome, '.local', 'bin');
+  fs.mkdirSync(nvmV20, { recursive: true });
+  fs.mkdirSync(nvmV22, { recursive: true });
+  fs.mkdirSync(localBin, { recursive: true });
+  const resolvedPath = resolveToolchainPath('/usr/bin:/bin', fakeHome);
+  const parts = resolvedPath.split(path.delimiter);
+  assert.equal(parts[0], '/usr/bin');
+  assert(parts.includes(localBin) && parts.includes(nvmV22), 'missing ~/.local/bin or newest nvm bin');
+  assert(!parts.includes(nvmV20), 'findNvmBin should pick only the newest nvm version');
+
+  const f = await fixture(t);
+  fs.mkdirSync(path.join(f.root, 'src'));
+  fs.mkdirSync(path.join(f.root, 'dist'));
+  fs.writeFileSync(path.join(f.root, 'src', 'code.js'), 'export const myAlphaToken = 123;\n');
+  fs.writeFileSync(path.join(f.root, 'dist', 'bundle.js'), 'export const myAlphaToken = 999;\n');
+
+  const regexSearch = await f.post('/execute', f.call('search_text', { query: 'myAlpha\\w+\\s*=\\s*123', regex: true, excludeDirs: ['dist'] }));
+  assert.equal(regexSearch.ok, true);
+  assert.match(regexSearch.output, /src\/code\.js:1:/);
+  assert.doesNotMatch(regexSearch.output, /dist\/bundle\.js/);
+
+  const redos = await f.post('/execute', f.call('search_text', { query: '(a+)+b', regex: true }));
+  assert.equal(redos.ok, false);
+  assert.match(redos.error, /tidak diizinkan/);
+
+  const boot = await f.post('/bootstrap');
+  assert.equal(boot.ok, true);
+  assert.equal(boot.workspace, 'project');
+  assert(Array.isArray(boot.topEntries) && boot.topEntries.includes('src/'));
+
+  const badTimeout = await f.post('/config', { commandTimeout: 50 });
+  assert.equal(badTimeout.status, 400);
+
+  const cfgDir = path.join(f.temp, 'cfg-state');
+  const b1 = createBridge({ workspacePath: f.root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, progressDirectory: cfgDir });
+  try {
+    const { port: p1 } = await b1.listen();
+    const res1 = await new Promise((resolve, reject) => {
+      const req = http.request(`http://127.0.0.1:${p1}/config`, { method: 'POST', agent: false, headers: {
+        Origin: `chrome-extension://${'a'.repeat(32)}`, Authorization: `Bearer ${b1.token}`, 'Content-Type': 'application/json',
+      } }, res => { let d = ''; res.on('data', c => d += c); res.on('end', () => resolve(JSON.parse(d))); });
+      req.on('error', reject); req.end(JSON.stringify({ commandTimeout: 90000 }));
+    });
+    assert.equal(res1.commandTimeout, 90000);
+  } finally {
+    await b1.close();
+  }
+
+  const restarted = createBridge({ workspacePath: f.root, extensionIds: ['a'.repeat(32)], port: 0, log: () => {}, progressDirectory: cfgDir });
+  try {
+    const { port: p2 } = await restarted.listen();
+    assert.equal(restarted.status().commandTimeout, 90000);
+    const reset = await new Promise((resolve, reject) => {
+      const req = http.request(`http://127.0.0.1:${p2}/config`, { method: 'POST', agent: false, headers: {
+        Origin: `chrome-extension://${'a'.repeat(32)}`, Authorization: `Bearer ${restarted.token}`, 'Content-Type': 'application/json',
+      } }, res => { let d = ''; res.on('data', c => d += c); res.on('end', () => resolve(JSON.parse(d))); });
+      req.on('error', reject); req.end(JSON.stringify({ profile: 'strict', allowGitWrite: false, commandTimeout: null }));
+    });
+    assert.equal(reset.commandTimeout, 30000);
+  } finally {
+    await restarted.close();
+  }
 });
 
 

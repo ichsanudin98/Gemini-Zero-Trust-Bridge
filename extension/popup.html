@@ -97,6 +97,10 @@
       <select id="maxSteps">
         <option value="0">Tanpa batas langkah</option><option value="3">3 langkah</option><option value="5">5 langkah</option><option value="10">10 langkah</option><option value="20">20 langkah</option><option value="30">30 langkah</option>
       </select>
+      <label for="commandTimeout">Batas waktu perintah (timeout)</label>
+      <select id="commandTimeout">
+        <option value="30000">30 detik (default)</option><option value="60000">60 detik</option><option value="120000">120 detik</option><option value="300000">300 detik</option>
+      </select>
       <p class="hint">Tetap berhenti jika pengiriman belum pasti, konteks berubah, atau kegagalan berulang tanpa kemajuan. Jeda/Off tersedia di panel chat.</p>
       <p id="policyInfo" class="hint break"></p>
     </div>
@@ -105,8 +109,8 @@
     <div id="savedSessionsGroup" class="divider">
       <label for="forgetSession">Koneksi tersimpan di sesi browser</label>
       <select id="forgetSession"></select>
-      <div class="row actions"><button id="forget" type="button" class="text-button danger">Lupakan koneksi</button><button id="wipeAll" type="button" class="text-button danger">Lupakan semua</button></div>
-      <p class="hint">Menghapus koneksi dan riwayat sesi, tanpa menghapus file atau menghentikan server.</p>
+      <div class="row actions"><button id="stopServer" type="button" class="text-button danger">Hentikan server</button><button id="forget" type="button" class="text-button danger">Lupakan koneksi</button><button id="wipeAll" type="button" class="text-button danger">Lupakan semua</button></div>
+      <p class="hint">Menghapus koneksi dan riwayat sesi, tanpa menghapus file. Hentikan server menutup server lokal yang dijalankan dari popup.</p>
     </div>
   </details>
   <script src="providers/registry.js"></script>

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -13,11 +14,63 @@ export const allowedCommands = (policy) => policy.toolchains === undefined ? PRO
   : [...new Set(['git', 'ls', ...policy.toolchains.flatMap(name => TOOLCHAINS[name] || [])])];
 const gitPrefix = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat'];
 
+function findNvmBin(home) {
+  const versionsDir = path.join(home, '.nvm', 'versions', 'node');
+  if (!fs.existsSync(versionsDir)) return null;
+  try {
+    const aliasFile = path.join(home, '.nvm', 'alias', 'default');
+    if (fs.existsSync(aliasFile)) {
+      const target = fs.readFileSync(aliasFile, 'utf8').trim();
+      const vMatch = /^v?(\d+(?:\.\d+)*)$/.exec(target);
+      if (vMatch) {
+        const prefix = `v${vMatch[1]}`;
+        const exact = path.join(versionsDir, prefix, 'bin');
+        if (fs.existsSync(exact)) return exact;
+        const matched = fs.readdirSync(versionsDir).filter(d => d.startsWith(prefix)).sort().pop();
+        if (matched && fs.existsSync(path.join(versionsDir, matched, 'bin'))) return path.join(versionsDir, matched, 'bin');
+      }
+    }
+    const entries = fs.readdirSync(versionsDir).filter(d => /^v?\d+/.test(d)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const bin = path.join(versionsDir, entries[i], 'bin');
+      if (fs.existsSync(bin)) return bin;
+    }
+  } catch { /* ignore unreadable nvm directory */ }
+  return null;
+}
+
+export function resolveToolchainPath(basePath = process.env.PATH || '', home = process.env.HOME || os.homedir()) {
+  const parts = String(basePath || '').split(path.delimiter).filter(Boolean);
+  const seen = new Set(parts);
+  const candidates = [];
+  if (home) {
+    const nvmBin = findNvmBin(home);
+    if (nvmBin) candidates.push(nvmBin);
+    candidates.push(
+      path.join(home, '.fnm', 'aliases', 'default', 'bin'),
+      path.join(home, '.volta', 'bin'),
+      path.join(home, '.pyenv', 'shims'),
+      path.join(home, '.local', 'bin'),
+      path.join(home, 'go', 'bin'),
+    );
+  }
+  candidates.push('/usr/local/go/bin', '/opt/homebrew/bin');
+  for (const dir of candidates) {
+    if (!seen.has(dir) && fs.existsSync(dir)) {
+      seen.add(dir);
+      parts.push(dir);
+    }
+  }
+  return parts.join(path.delimiter);
+}
+
 export function processEnv() {
   // Do not pass credentials, runtime injection, Git overrides, or arbitrary server environment.
-  const keys = ['PATH', 'HOME', 'USER', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'LANG', 'LC_ALL', 'JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT'];
-  return Object.fromEntries([...keys.filter(k => process.env[k]).map(k => [k, process.env[k]]),
-    ['GIT_TERMINAL_PROMPT', '0'], ['GIT_CONFIG_NOSYSTEM', '1'], ['GIT_CONFIG_GLOBAL', '/dev/null']]);
+  const keys = ['HOME', 'USER', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'LANG', 'LC_ALL', 'JAVA_HOME', 'ANDROID_HOME', 'ANDROID_SDK_ROOT'];
+  const entries = keys.filter(k => process.env[k]).map(k => [k, process.env[k]]);
+  const resolvedPath = resolveToolchainPath();
+  if (resolvedPath) entries.push(['PATH', resolvedPath]);
+  return Object.fromEntries([...entries, ['GIT_TERMINAL_PROMPT', '0'], ['GIT_CONFIG_NOSYSTEM', '1'], ['GIT_CONFIG_GLOBAL', '/dev/null']]);
 }
 
 export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChild, onChunk } = {}) {
@@ -52,12 +105,13 @@ export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChi
   });
 }
 
-export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
+export function commands(ws, dockerImage, { timeout = 30000, getTimeout } = {}) {
   const children = new Set(), containers = new Set();
   let closing = false;
   function launch(bin, args, options = {}) {
     if (closing) throw new Error('Server sedang berhenti.');
-    return run(bin, args, { cwd: ws.root, timeout, ...options, onChild: child => {
+    const activeTimeout = getTimeout ? getTimeout() : timeout;
+    return run(bin, args, { cwd: ws.root, timeout: activeTimeout, ...options, onChild: child => {
       children.add(child); child.once('close', () => children.delete(child));
     } });
   }
@@ -210,6 +264,13 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
       return [...new Set(files)];
     } catch { return []; }
   }
+  async function branchName() {
+    try {
+      await checkRepo();
+      const name = (await git(['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
+      return name || null;
+    } catch { return null; }
+  }
   async function preflight() {
     if (!dockerImage) return;
     try {
@@ -226,5 +287,5 @@ export function commands(ws, dockerImage, { timeout = 30000 } = {}) {
     }
     await Promise.all([...containers].map(name => run('docker', ['rm', '-f', name], { cwd: ws.root, timeout: 1500 }).catch(() => {})));
   }
-  return { execute, preflight, shutdown, dirtyFiles };
+  return { execute, preflight, shutdown, dirtyFiles, branchName };
 }

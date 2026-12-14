@@ -263,4 +263,14 @@ test('file_outline obeys autoRead, move_file obeys autoEdit, and delete_file rem
   assert.equal(z.target(move), 'a.js → b.js');
 });
 
+test('promptWithSkills formats compact bootstrap summary and errorHint covers move, delete, and native host', () => {
+  const z = core();
+  const prompt = z.promptWithSkills(null, { ok: true, workspace: 'demo-app', branch: 'mcpkit', dirtyCount: 3, topEntries: ['README.md', 'server/', 'extension/'] });
+  assert.match(prompt, /Konteks workspace: demo-app \| branch: mcpkit \| dirty: 3 \| top: README\.md, server\/, extension\//);
+  assert.match(prompt, /regex\?,excludeDirs\?/);
+  assert.match(z.errorHint('File tujuan berubah; baca ulang targetPath.'), /targetExpectedHash/);
+  assert.match(z.errorHint('delete_file memerlukan persetujuan manual.'), /Hapus file/);
+  assert.match(z.errorHint('Native host belum terpasang.'), /installer native host/i);
+});
+
 

@@ -30,7 +30,6 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
   const token = crypto.randomBytes(32).toString('hex');
   const tokenBuf = Buffer.from(`Bearer ${token}`);
   const origins = new Set(extensionIds.map(id => `chrome-extension://${id}`));
-  const cli = commands(ws, dockerImage, { timeout: commandTimeout });
   const progress = workspaceProgress(ws.id, { directory: progressDirectory, owner: serverId });
   const configStore = persistConfig ? workspaceConfig(ws.id, { directory: progressDirectory, ...(configTtlMs ? { ttlMs: configTtlMs } : {}) }) : null;
   let savedConfig = null;
@@ -38,6 +37,8 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
     try { savedConfig = configStore.load(); } catch { savedConfig = null; }
   }
   let profile = savedConfig?.profile || 'strict', toolchains = savedConfig ? [...savedConfig.toolchains] : [], allowGitWrite = Boolean(savedConfig?.allowGitWrite);
+  let configuredTimeout = savedConfig?.commandTimeout ?? null, activeTimeout = configuredTimeout ?? commandTimeout;
+  const cli = commands(ws, dockerImage, { timeout: commandTimeout, getTimeout: () => activeTimeout });
   let restoredConfig = Boolean(savedConfig), configExpiresAt = savedConfig?.expiresAt || null;
   let readTimestamps = [], actionTimestamps = [], tail = Promise.resolve();
   // Never evict execution IDs: at capacity fail closed until server restart.
@@ -45,7 +46,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
   let undoBytes = 0;
   const status = () => ({ ok: true, protocolVersion: 2, workspace: path.basename(ws.root), workspaceId: ws.id, serverId,
     progressCursor: progress.cursor(), progress: true, skills: true, profile, toolchains: [...toolchains], allowGitWrite, restoredConfig, configExpiresAt,
-    allowedCommands: allowedCommands({ toolchains }), dockerMode: Boolean(dockerImage), commandTimeout });
+    allowedCommands: allowedCommands({ toolchains }), dockerMode: Boolean(dockerImage), commandTimeout: activeTimeout });
   const audit = (event, detail) => log(`[${new Date().toISOString()}] ${event} ${JSON.stringify(detail)}`);
   function validateCall(body) {
     if (!TOOLS.has(body.tool) || !object(body.args)) throw new Error('Tool atau args tidak valid.');
@@ -190,7 +191,7 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
     res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     res.end(JSON.stringify(body));
   }
-  const READ_ROUTES = new Set(['/health', '/progress', '/skills', '/result', '/command-output', '/diagnostics/delivery', '/handoff-context']);
+  const READ_ROUTES = new Set(['/health', '/bootstrap', '/progress', '/skills', '/result', '/command-output', '/diagnostics/delivery', '/handoff-context']);
   const server = http.createServer(async (req, res) => {
     try {
       if (req.headers.host !== `127.0.0.1:${server.address()?.port}` || !origins.has(req.headers.origin)) return send(res, 403, { ok: false, error: 'Host/Origin ditolak.' });
@@ -235,6 +236,11 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
         validateCall({ ...body, tool: 'read_progress', args: {} });
         return send(res, 200, { ok: true, dirtyFiles: await cli.dirtyFiles() });
       }
+      if (req.url === '/bootstrap') {
+        const [branch, dirtyFiles] = await Promise.all([cli.branchName(), cli.dirtyFiles()]);
+        const topEntries = ws.walk('.', { depth: 1, limit: 25 }).map(entry => entry.relative + (entry.directory ? '/' : ''));
+        return send(res, 200, { ok: true, workspace: path.basename(ws.root), branch, topEntries, dirtyCount: dirtyFiles.length });
+      }
       if (req.url === '/skills') return send(res, 200, { ok: true, ...skills.list(body) });
       if (req.url === '/health') return send(res, 200, status());
       if (req.url === '/command-output') {
@@ -246,7 +252,13 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
         return send(res, 200, { ok: true, running, output: redacted.slice(-2000) });
       }
       if (req.url === '/config') {
-        if ((body.profile !== undefined && (typeof body.profile !== 'string' || !Object.hasOwn(PROFILES, body.profile))) || (body.allowGitWrite !== undefined && typeof body.allowGitWrite !== 'boolean')) return send(res, 400, { ok: false, error: 'Konfigurasi tidak valid.' });
+        const validTimeoutInput = body.commandTimeout === undefined || body.commandTimeout === null
+          || (Number.isInteger(body.commandTimeout) && body.commandTimeout >= 100 && body.commandTimeout <= 300000);
+        if (!validTimeoutInput
+          || (body.profile !== undefined && (typeof body.profile !== 'string' || !Object.hasOwn(PROFILES, body.profile)))
+          || (body.allowGitWrite !== undefined && typeof body.allowGitWrite !== 'boolean')) {
+          return send(res, 400, { ok: false, error: 'Konfigurasi tidak valid.' });
+        }
         if (body.toolchains !== undefined && (!Array.isArray(body.toolchains) || body.toolchains.length > 4
           || body.toolchains.some(name => typeof name !== 'string' || !Object.hasOwn(TOOLCHAINS, name)) || body.profile !== undefined)) return send(res, 400, { ok: false, error: 'Toolchain tidak valid. Pilih Node.js, Python, Go, atau Gradle.' });
         let nextToolchains = toolchains, nextProfile = profile;
@@ -258,10 +270,12 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
           nextToolchains = [...PROFILE_CHAINS[nextProfile]];
         }
         const nextAllowGitWrite = body.allowGitWrite ?? allowGitWrite;
-        const nextExpiresAt = configStore ? configStore.save({ toolchains: nextToolchains, allowGitWrite: nextAllowGitWrite }) : null;
+        const nextConfiguredTimeout = body.commandTimeout === undefined ? configuredTimeout : body.commandTimeout;
+        const nextExpiresAt = configStore ? configStore.save({ toolchains: nextToolchains, allowGitWrite: nextAllowGitWrite, commandTimeout: nextConfiguredTimeout }) : null;
         toolchains = nextToolchains; profile = nextProfile; allowGitWrite = nextAllowGitWrite;
+        configuredTimeout = nextConfiguredTimeout; activeTimeout = configuredTimeout ?? commandTimeout;
         restoredConfig = false; configExpiresAt = nextExpiresAt;
-        audit('CONFIG', { profile, toolchains, allowGitWrite });
+        audit('CONFIG', { profile, toolchains, allowGitWrite, commandTimeout: activeTimeout });
         return send(res, 200, status());
       }
       if (req.url === '/preview') return send(res, 200, preview(body));

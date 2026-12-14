@@ -566,9 +566,12 @@
   async function bridgePrompt() {
     if (!state.bound || switching) return ZT.prompt;
     const expected = identity(state);
-    const catalog = await ZT.message({ type: 'GET_SKILLS', context: context() });
+    const [catalog, bootstrap] = await Promise.all([
+      ZT.message({ type: 'GET_SKILLS', context: context() }),
+      ZT.message({ type: 'GET_BOOTSTRAP', context: context() }, 2000),
+    ]);
     if (expected !== identity(state) || switching || path !== location.pathname) throw new Error('Workspace berubah. Salin Prompt lagi.');
-    return ZT.promptWithSkills(catalog);
+    return ZT.promptWithSkills(catalog, bootstrap);
   }
   const widget = ZT.createWidget({
     refresh: render,

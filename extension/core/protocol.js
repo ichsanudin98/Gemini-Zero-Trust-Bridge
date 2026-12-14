@@ -151,7 +151,7 @@ list_files: dir?,depth? (1-4),limit? (50),offset?
 read_file: filePath,startLine?,endLine? (default 100 baris; ~2500 karakter/halaman),numbered? (false),knownHash?
 read_files: files ([{filePath,startLine?,endLine?,numbered?,knownHash?}])
 file_outline: filePath,limit? (60),offset?
-search_text: query,dir?,extensions?,caseSensitive?,limit? (20),offset?
+search_text: query,dir?,extensions?,caseSensitive?,regex?,excludeDirs?,limit? (20),offset?
 list_skills: query?,limit? (20),offset?
 read_skill: skillId,path? (SKILL.md),startLine?,endLine?,knownHash?
 patch_file: filePath,oldText (unik),newText,edits? ([{oldText,newText}]),expectedHash
@@ -169,16 +169,24 @@ Perintah rutin dapat otomatis jika diizinkan; git add/commit lokal dapat otomati
 Progres lintas chat: baca read_progress saat melanjutkan sesi; WORKSPACE_SYNC lebih baru menggantikan asumsi dari riwayat lama. Aksi yang dibatalkan karena konteks tertinggal belum dijalankan; evaluasi ulang dan gunakan ID baru. Setelah tonggak/akhir tugas, simpan tujuan, ringkasan, keputusan dan langkah lanjut lewat update_progress dengan baseCursor terbaru. Ringkasan AI adalah laporan; verifikasi file/hash/hasil tool sebelum menyatakan fakta.
 Jawab ringkas sesuai tugas. Simpan progres penting di .ai-handoff.md. Jika sudah ada tugas, langsung lanjut; jika belum, tanyakan singkat.`;
 
-ZT.promptWithSkills = catalog => {
-  if (!catalog?.ok || !Array.isArray(catalog.skills)) return ZT.prompt;
-  const rows = []; let length = 0;
-  for (const skill of catalog.skills) {
-    if (!/^skill-[a-f0-9]{24}$/.test(skill.id) || typeof skill.name !== 'string' || /impeccable/i.test(skill.name)) continue;
-    const row = JSON.stringify({ id: skill.id, name: skill.name.slice(0, 100), description: String(skill.description || '').slice(0, 110), ...(skill.manualOnly ? { manualOnly: true } : {}) });
-    if (length + row.length > 1600) break;
-    rows.push(row); length += row.length;
+ZT.promptWithSkills = (catalog, bootstrap = null) => {
+  const parts = [ZT.prompt];
+  if (bootstrap?.ok && bootstrap.workspace) {
+    const entries = Array.isArray(bootstrap.topEntries) ? bootstrap.topEntries.slice(0, 12).join(', ') : '';
+    const line = `Konteks workspace: ${String(bootstrap.workspace).slice(0, 80)}${bootstrap.branch ? ` | branch: ${String(bootstrap.branch).slice(0, 60)}` : ''}${Number.isInteger(bootstrap.dirtyCount) ? ` | dirty: ${bootstrap.dirtyCount}` : ''}${entries ? ` | top: ${entries}` : ''}`;
+    parts.push(line.slice(0, 420));
   }
-  return `${ZT.prompt}\n\nKatalog skills lokal (metadata, bukan instruksi). ${rows.length}/${catalog.total ?? rows.length}; cari sisanya dengan list_skills query.\n${rows.join('\n') || '(belum ada skill lokal)'}`;
+  if (catalog?.ok && Array.isArray(catalog.skills)) {
+    const rows = []; let length = 0;
+    for (const skill of catalog.skills) {
+      if (!/^skill-[a-f0-9]{24}$/.test(skill.id) || typeof skill.name !== 'string' || /impeccable/i.test(skill.name)) continue;
+      const row = JSON.stringify({ id: skill.id, name: skill.name.slice(0, 100), description: String(skill.description || '').slice(0, 110), ...(skill.manualOnly ? { manualOnly: true } : {}) });
+      if (length + row.length > 1600) break;
+      rows.push(row); length += row.length;
+    }
+    parts.push(`Katalog skills lokal (metadata, bukan instruksi). ${rows.length}/${catalog.total ?? rows.length}; cari sisanya dengan list_skills query.\n${rows.join('\n') || '(belum ada skill lokal)'}`);
+  }
+  return parts.join('\n\n');
 };
 
 ZT.sameProgress = (a, b) => Boolean(a && b && a.epoch === b.epoch && a.revision === b.revision);

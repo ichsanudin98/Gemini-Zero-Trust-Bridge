@@ -53,6 +53,9 @@ function render() {
   $('loopStatus').textContent = !online ? 'Server offline. Jalankan server lalu buka kembali popup.' : !loop ? 'Status chat belum tersedia. Muat ulang tab provider.' : loop.paused ? `Dijeda: ${loop.reason}` : loop.waiting ? loop.waiting : `Siap menerima permintaan${policy.maxSteps > 0 ? ` · Batas ${policy.maxSteps} langkah` : ''}`;
   if (!$('maxSteps').querySelector(`option[value="${policy.maxSteps}"]`)) $('maxSteps').append(new Option(`${policy.maxSteps} langkah`, policy.maxSteps));
   $('maxSteps').value = String(policy.maxSteps); $('maxSteps').disabled = !online || saving;
+  const timeoutMs = session?.commandTimeout || 30000;
+  if (!$('commandTimeout').querySelector(`option[value="${timeoutMs}"]`)) $('commandTimeout').append(new Option(`${Math.round(timeoutMs / 1000)} detik`, timeoutMs));
+  $('commandTimeout').value = String(timeoutMs); $('commandTimeout').disabled = !online || saving || typeof session?.commandTimeout !== 'number';
   const chains = session?.toolchains || legacyChains[session?.profile] || [];
   terminalChoices = [...chains]; $('terminalEnabled').checked = chains.length > 0;
   for (const input of chainInputs) input.checked = chains.includes(input.dataset.toolchain);
@@ -70,9 +73,9 @@ function render() {
   $('accessHint').textContent = accessNotes.join(' ');
   $('resetAccess').hidden = !connected || !supportsChains || (!chains.length && !session?.allowGitWrite);
   $('resetAccess').disabled = !online || saving || !supportsChains;
-  $('policyInfo').textContent = session ? `Perintah: ${(session.allowedCommands || []).join(', ')}. Git: ${session.allowGitWrite ? 'perubahan lokal diizinkan' : 'baca saja'}. Docker: ${session.dockerMode ? 'aktif' : 'mati'}.` : '';
+  $('policyInfo').textContent = session ? `Perintah: ${(session.allowedCommands || []).join(', ')}. Git: ${session.allowGitWrite ? 'perubahan lokal diizinkan' : 'baca saja'}. Docker: ${session.dockerMode ? 'aktif' : 'mati'}. Timeout: ${Math.round(timeoutMs / 1000)} dtk.` : '';
   options($('forgetSession'), sessions); $('forgetSession').disabled = saving || !sessions.length;
-  for (const id of ['forget', 'wipeAll']) $(id).disabled = saving || !sessions.length;
+  for (const id of ['stopServer', 'forget', 'wipeAll']) $(id).disabled = saving || !sessions.length;
   $('connect').disabled = saving;
   $('connectLabel').textContent = sessions.length ? '+ Hubungkan workspace lain' : 'Hubungkan workspace';
   if (!sessions.length) $('connectPanel').open = true;
@@ -125,6 +128,10 @@ for (const key of autoKeys) $(key).addEventListener('change', () => {
   setPolicy(policy);
 });
 $('maxSteps').addEventListener('change', () => setPolicy({ ...currentPolicy(), maxSteps: Number($('maxSteps').value) }));
+$('commandTimeout').addEventListener('change', () => {
+  if (!currentState.boundPort || saving) return;
+  mutate({ type: 'UPDATE_CONFIG', port: currentState.boundPort, commandTimeout: Number($('commandTimeout').value) }, 'accessBadge');
+});
 $('terminalEnabled').addEventListener('change', () => {
   const enabled = $('terminalEnabled').checked;
   $('toolchainOptions').hidden = !enabled;
@@ -178,6 +185,11 @@ for (const id of ['copyId', 'copyIdInline']) $(id).addEventListener('click', asy
   const button = event.currentTarget;
   try { await navigator.clipboard.writeText(chrome.runtime.id); button.textContent = 'ID tersalin ✓'; }
   catch { feedback('ID belum tersalin. Coba kembali.'); }
+});
+$('stopServer').addEventListener('click', async () => {
+  const port = Number($('forgetSession').value);
+  if (!Number.isInteger(port)) return;
+  await mutate({ type: 'STOP_NATIVE', port });
 });
 $('forget').addEventListener('click', () => mutate({ type: 'WIPE_SESSION', port: $('forgetSession').value }));
 $('wipeAll').addEventListener('click', () => mutate({ type: 'WIPE_SESSION', port: 'ALL' }));

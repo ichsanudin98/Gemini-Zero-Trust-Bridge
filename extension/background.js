@@ -103,7 +103,7 @@ async function handle(msg, sender) {
   const popup = sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL('popup.html');
   const content = sender.id === chrome.runtime.id && sender.frameId === 0 && sender.tab?.id && ZT.providerInfo.some(p => p.origin === sender.origin);
   if (!popup && !content) throw new Error('Pengirim tidak diizinkan.');
-  const popupTypes = new Set(['GET_POPUP_STATE', 'CONNECT_SESSION', 'LAUNCH_NATIVE', 'BIND_TAB', 'WIPE_SESSION', 'UPDATE_CONFIG', 'UPDATE_AUTO_POLICY']);
+  const popupTypes = new Set(['GET_POPUP_STATE', 'CONNECT_SESSION', 'LAUNCH_NATIVE', 'STOP_NATIVE', 'BIND_TAB', 'WIPE_SESSION', 'UPDATE_CONFIG', 'UPDATE_AUTO_POLICY']);
   if (popupTypes.has(msg.type) && !popup) throw new Error('Pengaturan hanya dari popup ekstensi.');
   if (!popupTypes.has(msg.type) && !content) throw new Error('Pesan hanya dari tab provider.');
 
@@ -160,29 +160,52 @@ async function handle(msg, sender) {
     });
     await notifyTab(tabId); return { ok: true };
   }
-  if (msg.type === 'WIPE_SESSION') {
+  async function clearSessionData(port) {
     let wipedWorkspaceId = null;
     await updateStore(store => {
-      if (msg.port === 'ALL') Object.assign(store, emptyStore());
+      if (port === 'ALL') Object.assign(store, emptyStore());
       else {
-        wipedWorkspaceId = store.sessions[msg.port]?.workspaceId;
-        delete store.sessions[msg.port];
-        for (const [id, b] of Object.entries(store.bindings)) if (String(b.port) === String(msg.port)) delete store.bindings[id];
+        wipedWorkspaceId = store.sessions[port]?.workspaceId;
+        delete store.sessions[port];
+        for (const [id, b] of Object.entries(store.bindings)) if (String(b.port) === String(port)) delete store.bindings[id];
         for (const key of Object.keys(store.histories)) if (key.startsWith(`${wipedWorkspaceId}:`)) delete store.histories[key];
       }
     });
-    if (msg.port === 'ALL') await saveLocalHistories({});
+    if (port === 'ALL') await saveLocalHistories({});
     else if (wipedWorkspaceId) {
       const local = await getLocalHistories();
       for (const key of Object.keys(local)) if (key.startsWith(`${wipedWorkspaceId}:`)) delete local[key];
       await saveLocalHistories(local);
     }
+  }
+  if (msg.type === 'STOP_NATIVE') {
+    const port = Number(msg.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Port server tidak valid.');
+    let stopped;
+    try {
+      stopped = await chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: 'stop', port, extensionId: chrome.runtime.id });
+    } catch (err) {
+      const text = String(err?.message || err || '');
+      if (/not found|forbidden|native messaging/i.test(text)) {
+        throw new Error(`Native host belum terpasang. Jalankan di terminal repo: node server/native-host.mjs --install --ext-id ${chrome.runtime.id}`);
+      }
+      throw new Error(text || 'Gagal menghentikan server lokal.');
+    }
+    if (!stopped?.ok) throw new Error(stopped?.error || 'Gagal menghentikan server lokal.');
+    await clearSessionData(port);
+    await notifyAll();
+    return { ok: true, stopped: Boolean(stopped.stopped), pid: stopped.pid || null };
+  }
+  if (msg.type === 'WIPE_SESSION') {
+    await clearSessionData(msg.port);
     await notifyAll(); return { ok: true };
   }
   if (msg.type === 'UPDATE_CONFIG') {
     const s = (await getStore()).sessions[msg.port]; if (!s) throw new Error('Sesi tidak ditemukan.');
     if (msg.toolchains !== undefined && !Array.isArray(s.toolchains)) throw new Error('Restart server untuk memakai pilihan toolchain, lalu hubungkan kembali.');
-    const result = await callServer(s, '/config', { profile: msg.profile, toolchains: msg.toolchains, allowGitWrite: msg.allowGitWrite });
+    const payload = { profile: msg.profile, toolchains: msg.toolchains, allowGitWrite: msg.allowGitWrite };
+    if (msg.commandTimeout !== undefined) payload.commandTimeout = msg.commandTimeout;
+    const result = await callServer(s, '/config', payload);
     if (result.ok && result.serverId === s.serverId) await updateStore(store => {
       if (store.sessions[msg.port]?.serverId === s.serverId) Object.assign(store.sessions[msg.port], result);
     });
@@ -240,6 +263,10 @@ async function handle(msg, sender) {
     return result;
   }
   if (msg.type === 'GET_SKILLS') return session.skills ? callServer(session, '/skills') : { ok: false, error: 'Restart server terbaru untuk skills lokal.' };
+  if (msg.type === 'GET_BOOTSTRAP') {
+    try { return await callServer(session, '/bootstrap'); }
+    catch { return { ok: false }; }
+  }
   if (msg.type === 'GET_HANDOFF_CONTEXT') {
     try {
       const res = await callServer(session, '/handoff-context', { context: { workspaceId: state.workspaceId, serverId: state.serverId, provider: state.provider, conversationId: state.conversationId, requestId: crypto.randomUUID() } });

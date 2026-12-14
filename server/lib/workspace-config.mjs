@@ -51,18 +51,22 @@ export function workspaceConfig(workspaceId, { directory = path.join(os.homedir(
     }
     if (typeof parsed.allowGitWrite !== 'boolean' || !Array.isArray(parsed.toolchains) || parsed.toolchains.length > 4) return null;
     if (parsed.toolchains.some(name => typeof name !== 'string' || !Object.hasOwn(TOOLCHAINS, name))) return null;
+    const validTimeout = parsed.commandTimeout === undefined || (Number.isInteger(parsed.commandTimeout) && parsed.commandTimeout >= 100 && parsed.commandTimeout <= 300000);
+    if (!validTimeout) return null;
     const toolchains = [...new Set(parsed.toolchains)];
     return {
       profile: profileForChains(toolchains),
       toolchains,
       allowGitWrite: parsed.allowGitWrite,
+      ...(parsed.commandTimeout !== undefined ? { commandTimeout: parsed.commandTimeout } : {}),
       expiresAt: parsed.expiresAt,
     };
   }
 
-  function save({ toolchains, allowGitWrite }) {
+  function save({ toolchains, allowGitWrite, commandTimeout = null }) {
     const unique = [...new Set(toolchains)];
-    if (!unique.length && !allowGitWrite) {
+    const hasTimeout = Number.isInteger(commandTimeout) && commandTimeout >= 100 && commandTimeout <= 300000;
+    if (!unique.length && !allowGitWrite && !hasTimeout) {
       clear();
       return null;
     }
@@ -74,6 +78,7 @@ export function workspaceConfig(workspaceId, { directory = path.join(os.homedir(
       profile: profileForChains(unique),
       toolchains: unique,
       allowGitWrite: Boolean(allowGitWrite),
+      ...(hasTimeout ? { commandTimeout } : {}),
       updatedAt: now,
       expiresAt: now + ttlMs,
     };

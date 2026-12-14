@@ -73,6 +73,7 @@ summary { cursor:pointer; padding:3px 0; }
 .notice { padding:12px 18px; color:#cfdfd9; background:#203c36; font-size:14px; overflow-wrap:anywhere; }
 .notice[data-tone=warn] { color:#f0cf8b; background:#3a3021; }
 .notice[data-tone=error] { color:#f3aaa4; background:#3b2829; }
+.selector-warn { margin:0; padding:9px 18px; color:#f0cf8b; background:#3a3021; font-size:12px; border-bottom:1px solid var(--line); }
 .utility { margin:0; padding:10px 18px; border-top:1px solid var(--line); }
 .utility > summary { font-size:13px; }
 .utility button { margin-top:8px; }
@@ -204,12 +205,17 @@ input { accent-color:var(--accent); }
     $('autoSummary').textContent = `${!autoOn ? 'Otomatisasi mati' : auto.paused ? auto.pauseKind === 'manual' ? 'Dijeda' : 'Perlu perhatian' : auto.waiting ? auto.waiting.reason : ZT.policyLabel(p)}${p.maxSteps > 0 ? ` · ${auto.steps}/${p.maxSteps}` : ''}${auto.paused && autoOn ? ` · ${auto.reason || 'Periksa hasil atau draft.'}` : ''}`;
     $('pause').textContent = auto.paused ? 'Lanjutkan' : 'Jeda';
     $('pause').hidden = !autoOn; $('off').hidden = !autoOn;
-    let diagText = '';
-    if (diagnosticsOpen || !state.bound) {
+    let diagText = '', selectorWarn = '';
+    if (diagnosticsOpen || state.bound || !state.bound) {
       const diag = typeof diagnostics === 'function' ? diagnostics() : diagnostics;
-      const selectorStatus = diag.selectorIssues?.length ? `PERINGATAN (${diag.selectorIssues.join(', ')})` : 'OK';
-      diagText = `Provider: ${diag.provider} | Build: ${diag.build || 'unknown'} | Selector: ${selectorStatus} | Editor: ${diag.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diag.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diag.responses}${Number.isFinite(diag.scanMs) ? ` | Scan: ${diag.scanMs} ms` : ''} | Generating: ${diag.generating ? 'ya' : 'tidak'} | Draft: ${diag.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diag.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diag.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
-      $('diagPanel').textContent = diagText;
+      if (diag?.selectorIssues?.length) {
+        selectorWarn = `Selector ${diag.provider || 'halaman'} berubah (${diag.selectorIssues.join(', ')}). Cek Diagnostik atau gunakan Salin/.txt.`;
+      }
+      if (diagnosticsOpen || !state.bound) {
+        const selectorStatus = diag?.selectorIssues?.length ? `PERINGATAN (${diag.selectorIssues.join(', ')})` : 'OK';
+        diagText = `Provider: ${diag?.provider || '-'} | Build: ${diag?.build || 'unknown'} | Selector: ${selectorStatus} | Editor: ${diag?.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diag?.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diag?.responses ?? 0}${Number.isFinite(diag?.scanMs) ? ` | Scan: ${diag.scanMs} ms` : ''} | Generating: ${diag?.generating ? 'ya' : 'tidak'} | Draft: ${diag?.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diag?.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diag.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
+        $('diagPanel').textContent = diagText;
+      }
     }
     tabLabel('pending', 'Aktivitas', queue.items.size); tabLabel('logs', 'Riwayat', logs.length);
     $('pending').setAttribute('aria-pressed', String(mode === 'pending')); $('logs').setAttribute('aria-pressed', String(mode === 'logs'));
@@ -218,7 +224,7 @@ input { accent-color:var(--accent); }
     const nextScope = JSON.stringify([state.bindingId, state.workspaceId, state.provider, state.conversationId, state.path]);
     const queueKey = [...queue.items.values()].map(item => [item.call.id, argsKey(item.call.args), item.state, item.error || '', item.deliveryPhase || '', item.fileAttached || '', item.formatted?.length || 0, Boolean(item.confirmed), Boolean(item.undone), Boolean(item.inserting), Boolean(item.sendDispatched), Boolean(item.pendingDraft), Boolean(item.preview), Boolean(item.result), Boolean(item.result?.ok), item.result?.error || '']);
     const logsKey = `${logs.length}:${logs[0]?.call?.id || ''}:${logs.map(l => l.undone ? 1 : 0).join('')}`;
-    const nextBodyKey = JSON.stringify([nextScope, Boolean(state.bound), mode, diagnosticsOpen && !state.bound ? diagText : diagnosticsOpen, p, Boolean(state.allowGitWrite), auto.paused, auto.pauseKind, auto.reason || '', auto.waiting?.kind || '', auto.waiting?.reason || '', queueKey, logsKey]);
+    const nextBodyKey = JSON.stringify([nextScope, Boolean(state.bound), mode, diagnosticsOpen && !state.bound ? diagText : diagnosticsOpen, selectorWarn, p, Boolean(state.allowGitWrite), auto.paused, auto.pauseKind, auto.reason || '', auto.waiting?.kind || '', auto.waiting?.reason || '', queueKey, logsKey]);
     if (nextBodyKey === lastBodyKey) {
       for (const badge of $('body').querySelectorAll('.badge[data-elapsed-for]')) {
         const item = queue.items.get(badge.dataset.elapsedFor);
@@ -256,6 +262,11 @@ input { accent-color:var(--accent); }
       body.append(box);
       restoreBody(savedView);
       return;
+    }
+    if (selectorWarn) {
+      const warn = el('p', selectorWarn, 'selector-warn');
+      warn.setAttribute('role', 'status');
+      body.append(warn);
     }
     if (mode === 'pending') {
       if (!queue.items.size) body.append(el('p', logs.length ? 'Siap menerima permintaan berikutnya dari AI.' : 'Siap. Klik Prompt di atas, lalu tempel bersama tugasmu di chat.', 'empty'));

@@ -12,6 +12,9 @@ globalThis.ZT = globalThis.ZT || {};
     [/oldText ditemukan 0 kali|oldText ditemukan lebih dari satu/i, 'Teks target pada patch_file tidak cocok persis (cek spasi, indentasi, atau CRLF). AI perlu membaca ulang bagian file tersebut.'],
     [/Toolchain "[^"]+" belum diaktifkan/i, 'Aktifkan toolchain terkait (Node/Python/Go/Gradle) di popup → Akses perintah jika ingin menjalankan perintah ini.'],
     [/tidak tersedia di bridge|tidak ada di allowlist bridge/i, 'Perintah shell tersebut memang diblokir oleh allowlist bridge; AI harus memakai tool file bridge (write_file/read_file/search_text/list_files).'],
+    [/targetExpectedHash|File tujuan (?:sudah ada|berubah)/i, 'File tujuan sudah ada atau berubah. Baca ulang targetPath lalu isi targetExpectedHash pada move_file.'],
+    [/delete_file memerlukan persetujuan manual/i, 'Penghapusan file (delete_file) selalu memerlukan persetujuan manual lewat tombol Hapus file di panel aktivitas.'],
+    [/Native host belum terpasang/i, 'Jalankan installer native host di terminal repo agar server bisa dinyalakan atau dihentikan langsung dari popup.'],
   ];
 
   // Return one short, actionable recovery hint for local bridge/editor errors,

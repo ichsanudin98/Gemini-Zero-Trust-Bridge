@@ -120,5 +120,19 @@
     const saved = JSON.stringify(window.popupAppearanceFixture);
     assert(!saved.includes('token') && !saved.includes('autoRead') && !saved.includes('autoSend'), 'appearance contains security state');
   });
+  await check('commandTimeout change updates server config without clearing toolchains and stopServer dispatches STOP_NATIVE', async () => {
+    const e = await frame();
+    e.$('accessSection').open = true; await e.change('terminalEnabled', true);
+    const nodeChain = e.doc.querySelector('[data-toolchain="node"]'); nodeChain.checked = true; nodeChain.dispatchEvent(new Event('change')); await wait();
+    e.$('advanced').open = true;
+    await e.change('commandTimeout', '60000');
+    const cfgCall = e.w.popupFixture.calls.filter(c => c.type === 'UPDATE_CONFIG').at(-1);
+    assert(cfgCall?.commandTimeout === 60000, 'commandTimeout UPDATE_CONFIG missing');
+    assert(e.w.popupFixture.state.sessions[43110].toolchains.join(',') === 'node', 'commandTimeout update dropped toolchains');
+    assert(e.$('policyInfo').textContent.includes('Timeout: 60 dtk'), 'policyInfo timeout display missing');
+    e.$('stopServer').click(); await wait();
+    assert(e.w.popupFixture.calls.some(c => c.type === 'STOP_NATIVE' && c.port === 43110), 'STOP_NATIVE not dispatched');
+    assert(e.$('connectPanel').open && e.$('workSection').hidden, 'stopServer did not reset UI to disconnected');
+  });
   document.title = `${failed ? 'FAIL' : 'PASS'}: ${passed} popup checks`; output.className = failed ? 'fail' : 'pass'; document.body.dataset.result = failed ? 'fail' : 'pass';
 })();

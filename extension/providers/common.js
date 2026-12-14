@@ -271,7 +271,18 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     const cleanName = String(name || 'result.txt').replace(/[^\w.-]/g, '_');
     const file = new File([String(content || '')], cleanName, { type });
     const buildTransfer = () => { const dt = new DataTransfer(); dt.items.add(file); return dt; };
-    const input = findFileInput(el);
+    let input = findFileInput(el);
+    if (!input && config.uploadTriggers?.length) {
+      for (const selector of config.uploadTriggers) {
+        const trigger = [...doc.querySelectorAll(selector)].find(btn => visible(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true');
+        if (!trigger) continue;
+        trigger.click();
+        await wait(150);
+        if (cancelled()) return { ok: false, error: 'Konteks atau kebijakan berubah.' };
+        input = findFileInput(el);
+        if (input) break;
+      }
+    }
     if (input) {
       try {
         const dt = buildTransfer();

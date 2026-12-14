@@ -544,6 +544,38 @@
       assert(w.fixture.view.queue.items.has('fresh_next_turn') && oldNode !== newerNode, 'fresh next turn request missing');
       w.fixture.actions.skip(w.fixture.view.queue.items.get('fresh_next_turn'));
     });
+    await check(`${provider}: uploadTriggers mounts hidden file input dynamically and selector warning banner reacts to missing editor`, async () => {
+      const ed = adapter.editor();
+      const triggerSel = provider === 'gemini' ? 'Add files' : provider === 'chatgpt' ? 'Upload file' : 'Attach file';
+      const trigBtn = doc.createElement('button');
+      trigBtn.setAttribute('aria-label', triggerSel);
+      trigBtn.textContent = '+';
+      let dynInput = null, dynChanges = 0;
+      trigBtn.addEventListener('click', () => {
+        dynInput = doc.createElement('input'); dynInput.type = 'file'; dynInput.accept = '.txt,text/plain';
+        dynInput.addEventListener('change', () => dynChanges++);
+        ed.parentElement.append(dynInput);
+      });
+      ed.parentElement.append(trigBtn);
+      try {
+        const dynRes = await adapter.attachFile('dynamic.txt', 'hello trigger');
+        assert(dynRes.ok && dynRes.method === 'file-input' && dynChanges === 1, `uploadTriggers attach failed: ${JSON.stringify(dynRes)}`);
+      } finally {
+        trigBtn.remove(); dynInput?.remove();
+      }
+
+      const placeholder = doc.createComment('ed-slot');
+      ed.replaceWith(placeholder);
+      try {
+        w.fixture.actions.refresh();
+        const warnText = w.fixture.shadow.querySelector('.selector-warn')?.textContent || '';
+        assert(warnText.includes('Selector') && warnText.includes('editor'), `proactive selector warning missing: ${warnText}`);
+      } finally {
+        placeholder.replaceWith(ed);
+        w.fixture.actions.refresh();
+      }
+      assert(!w.fixture.shadow.querySelector('.selector-warn'), 'selector warning did not clear after restoring editor');
+    });
   }
   document.title = `${failed ? 'FAIL' : 'PASS'}: ${passed} browser checks`;
   output.className = failed ? 'fail' : 'pass';

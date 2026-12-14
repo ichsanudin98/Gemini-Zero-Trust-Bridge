@@ -7,5 +7,6 @@ ZT.adapters.chatgpt = () => ZT.createAdapter({
   responses: '[data-message-author-role="assistant"]',
   turns: '[data-message-author-role="user"], [data-message-author-role="assistant"]', users: '[data-message-author-role="user"]',
   fileInputs: ['form input[type="file"]', 'input[type="file"]'],
+  uploadTriggers: ['button[data-testid="composer-plus-btn"]', 'button[aria-label*="Upload file" i]', 'button[aria-label*="Attach files" i]', 'button[aria-label*="Add files" i]'],
   dropTargets: ['form', '#prompt-textarea'],
 });

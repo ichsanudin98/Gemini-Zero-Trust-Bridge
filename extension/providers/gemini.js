@@ -6,5 +6,6 @@ ZT.adapters.gemini = () => ZT.createAdapter({
   streaming: 'model-response [aria-busy="true"], model-response[aria-busy="true"]',
   responses: 'model-response', turns: 'user-query, model-response', users: 'user-query',
   fileInputs: ['input[type="file"][name="Filedata"]', 'uploader input[type="file"]', 'input[type="file"]'],
+  uploadTriggers: ['button[aria-label*="Add files" i]', 'button[aria-label*="Upload" i]', 'button[aria-label*="Tambah file" i]', 'button[mattooltip*="Add" i]'],
   dropTargets: ['rich-textarea', '.text-input-field', 'div.ql-editor'],
 });
