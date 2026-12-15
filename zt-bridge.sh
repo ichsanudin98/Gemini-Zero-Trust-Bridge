@@ -552,6 +552,83 @@ view_logs() {
   echo ""
 }
 
+pack_release_bundles() {
+  local out_dir="$1"
+  local version="$2"
+  mkdir -p "$out_dir"
+  local stage_dir
+  stage_dir="$(mktemp -d)"
+
+  local ext_name="zero-trust-bridge-extension-v${version}"
+  local full_name="zero-trust-bridge-v${version}"
+
+  cp -R "$SCRIPT_DIR/extension" "$stage_dir/$ext_name"
+  mkdir -p "$stage_dir/$full_name"
+  cp -R "$SCRIPT_DIR/extension" "$SCRIPT_DIR/server" "$SCRIPT_DIR/zt-bridge.sh" "$SCRIPT_DIR/README.md" "$stage_dir/$full_name/"
+  chmod +x "$stage_dir/$full_name/zt-bridge.sh"
+
+  if command -v zip >/dev/null 2>&1; then
+    (cd "$stage_dir" && zip -rq "$out_dir/${ext_name}.zip" "$ext_name")
+  else
+    tar -czf "$out_dir/${ext_name}.tar.gz" -C "$stage_dir" "$ext_name"
+  fi
+  tar -czf "$out_dir/${full_name}.tar.gz" -C "$stage_dir" "$full_name"
+  rm -rf "$stage_dir"
+}
+
+create_github_release() {
+  local mode="${1:-prerelease}"
+  local custom_tag="${2:-}"
+  local pre_flag=()
+
+  case "$mode" in
+    prerelease|--prerelease|pre) pre_flag=(--prerelease) ;;
+    release|--release|stable)    pre_flag=() ;;
+    v*|[0-9]*)
+      custom_tag="$mode"
+      mode="prerelease"
+      pre_flag=(--prerelease)
+      ;;
+    *)
+      echo -e "${RED}Mode tidak dikenal: $mode. Gunakan: prerelease | release${NC}" >&2
+      return 1
+      ;;
+  esac
+
+  if ! command -v gh >/dev/null 2>&1; then
+    echo -e "${RED}GitHub CLI (gh) belum terpasang. Install gh lalu jalankan: gh auth login${NC}" >&2
+    return 1
+  fi
+  if ! gh auth status >/dev/null 2>&1; then
+    echo -e "${RED}gh belum login. Jalankan: gh auth login${NC}" >&2
+    return 1
+  fi
+  if [ -n "$(git -C "$SCRIPT_DIR" status --porcelain)" ]; then
+    echo -e "${RED}Working tree masih kotor. Commit/stash perubahan dulu sebelum release.${NC}" >&2
+    return 1
+  fi
+
+  local branch version tag tmp_out
+  branch="$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD)"
+  version="$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).version)" "$SCRIPT_DIR/extension/manifest.json")"
+  tag="${custom_tag:-v$version}"
+
+  echo -e "${CYAN}Push branch '$branch' ke origin...${NC}"
+  git -C "$SCRIPT_DIR" push -u origin "$branch" || return 1
+
+  tmp_out="$(mktemp -d)"
+  trap 'rm -rf "$tmp_out"' RETURN
+  pack_release_bundles "$tmp_out" "$version"
+
+  echo -e "${CYAN}Membuat GitHub ${mode} '$tag' dari branch '$branch'...${NC}"
+  gh -R "$(git -C "$SCRIPT_DIR" remote get-url origin)" release create "$tag" \
+    "$tmp_out"/* \
+    --target "$branch" \
+    --title "Zero Trust Bridge $tag ($branch)" \
+    --generate-notes \
+    "${pre_flag[@]}"
+}
+
 # --- Mode Subcommand Langsung ---
 case "${1:-}" in
   start)   start_server 1 "${2:-}" "${3:-}"; exit $? ;;
@@ -570,6 +647,16 @@ case "${1:-}" in
     ws_dir="$(cd -P "$ws_dir" 2>/dev/null && pwd || echo "$ws_dir")"
     node -e 'const [ws, entry] = process.argv.slice(1); console.log(JSON.stringify({ mcpServers: { "zero-trust-bridge": { command: process.execPath, args: [entry, "--workspace", ws] } } }, null, 2));' "$ws_dir" "$SCRIPT_DIR/server/mcp.mjs"
     exit 0 ;;
+  pack)
+    ver="$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).version)" "$SCRIPT_DIR/extension/manifest.json")"
+    out="${2:-/tmp/ztb-dist}"
+    pack_release_bundles "$out" "$ver"
+    echo -e "${GREEN}✅ Bundle dibuat di $out:${NC}"
+    ls -1 "$out"
+    exit 0 ;;
+  release)
+    create_github_release "${2:-prerelease}" "${3:-}"
+    exit $? ;;
 esac
 
 # --- Menu Interaktif Multi-Workspace ---
