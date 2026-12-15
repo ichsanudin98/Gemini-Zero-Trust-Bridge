@@ -54,6 +54,7 @@ function conversation(sender, url) {
 function stateFor(store, sender, url) {
   const conv = conversation(sender, url), binding = store.bindings[String(sender.tab.id)], s = binding && store.sessions[binding.port];
   return { ...conv, bound: Boolean(s), ...(s ? { port: s.port, workspace: s.workspace, workspaceId: s.workspaceId, serverId: s.serverId,
+    serverOnline: s.online !== false, ...(s.lastError ? { serverError: s.lastError } : {}),
     progress: Boolean(s.progress), skills: Boolean(s.skills), profile: s.profile, toolchains: s.toolchains, allowGitWrite: s.allowGitWrite, restoredConfig: Boolean(s.restoredConfig), dockerMode: s.dockerMode, bindingId: binding.id } : {}),
     autoPolicy: binding?.policy || ZT.defaultPolicy(), policyRevision: binding?.policyRevision || null };
 }
@@ -107,17 +108,23 @@ async function handle(msg, sender) {
   if (popupTypes.has(msg.type) && !popup) throw new Error('Pengaturan hanya dari popup ekstensi.');
   if (!popupTypes.has(msg.type) && !content) throw new Error('Pesan hanya dari tab provider.');
 
+  const lastHealthProbe = Object.create(null);
+  async function probeSessionHealth(s) {
+    lastHealthProbe[s.port] = Date.now();
+    const health = await callServer(s, '/health');
+    let flipped = false;
+    await updateStore(store => {
+      const current = store.sessions[s.port];
+      if (!current || current.token !== s.token) return;
+      const same = Boolean(health.ok && health.protocolVersion === 2 && health.serverId === current.serverId && health.workspaceId === current.workspaceId);
+      if (Boolean(current.online !== false) !== same) flipped = true;
+      store.sessions[s.port] = { ...current, ...(same ? health : {}), online: same, lastError: same ? null : health.error || 'Server offline atau sesi berubah; hubungkan ulang.' };
+    });
+    return flipped;
+  }
   if (msg.type === 'GET_POPUP_STATE') {
     const snapshot = await getStore();
-    await Promise.all(Object.values(snapshot.sessions).map(async s => {
-      const health = await callServer(s, '/health');
-      await updateStore(store => {
-        const current = store.sessions[s.port];
-        if (!current || current.token !== s.token) return;
-        const same = health.ok && health.protocolVersion === 2 && health.serverId === current.serverId && health.workspaceId === current.workspaceId;
-        store.sessions[s.port] = { ...current, ...(same ? health : {}), online: same, lastError: same ? null : health.error || 'Sesi berubah; Connect ulang.' };
-      });
-    }));
+    await Promise.all(Object.values(snapshot.sessions).map(probeSessionHealth));
     const store = await getStore();
     const sessions = Object.fromEntries(Object.entries(store.sessions).map(([p, s]) => { const { token, ...safe } = s; return [p, safe]; }));
     const binding = store.bindings[String(msg.activeTabId)];
@@ -238,7 +245,15 @@ async function handle(msg, sender) {
   if (msg.type === 'GET_TAB_STATE') {
     const tab = await chrome.tabs.get(sender.tab.id);
     if (new URL(tab.url).origin !== sender.origin) throw new Error('Provider berubah.');
-    return { ok: true, state: stateFor(await getStore(), sender, tab.url) };
+    let store = await getStore();
+    if (msg.checkHealth) {
+      const binding = store.bindings[String(sender.tab.id)], s = binding && store.sessions[binding.port];
+      if (s && Date.now() - (lastHealthProbe[s.port] || 0) >= 8000) {
+        await probeSessionHealth(s);
+        store = await getStore();
+      }
+    }
+    return { ok: true, state: stateFor(store, sender, tab.url) };
   }
   if (msg.type === 'SET_TAB_ATTENTION') {
     if (!sender.tab?.id) return { ok: true };

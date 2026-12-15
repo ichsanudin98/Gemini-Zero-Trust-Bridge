@@ -74,6 +74,7 @@ summary { cursor:pointer; padding:3px 0; }
 .notice[data-tone=warn] { color:#f0cf8b; background:#3a3021; }
 .notice[data-tone=error] { color:#f3aaa4; background:#3b2829; }
 .selector-warn { margin:0; padding:9px 18px; color:#f0cf8b; background:#3a3021; font-size:12px; border-bottom:1px solid var(--line); }
+.batch-bar { padding:10px 18px; border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .utility { margin:0; padding:10px 18px; border-top:1px solid var(--line); }
 .utility > summary { font-size:13px; }
 .utility button { margin-top:8px; }
@@ -194,7 +195,7 @@ input { accent-color:var(--accent); }
   };
   function render({ adapter, state, queue, logs, auto, diagnostics, notes }) {
     $('title').textContent = 'Zero Trust Bridge';
-    $('workspace').textContent = state.bound ? `${state.workspace} · ${adapter.name} · :${state.port}${state.dockerMode ? ' · Docker' : ''}` : 'Belum terhubung';
+    $('workspace').textContent = state.bound ? `${state.workspace} · ${adapter.name} · :${state.port}${state.serverOnline === false ? ' · offline' : ''}${state.dockerMode ? ' · Docker' : ''}` : 'Belum terhubung';
     if (shadow.activeElement !== $('notes')) $('notes').value = notes || '';
     const p = state.autoPolicy || ZT.defaultPolicy(), autoOn = p.autoRead || p.autoEdit || p.autoTasks || p.autoInsert;
     toolsBar.classList.toggle('hidden', !state.bound);
@@ -217,6 +218,10 @@ input { accent-color:var(--accent); }
         $('diagPanel').textContent = diagText;
       }
     }
+    const serverOffline = Boolean(state.bound && state.serverOnline === false);
+    const manualReads = mode === 'pending' && state.bound && !serverOffline
+      ? [...queue.items.values()].filter(item => item.state === 'PENDING' && !item.result && ZT.readTools?.has(item.call.tool) && !ZT.autoEligible(item.call, p, state))
+      : [];
     tabLabel('pending', 'Aktivitas', queue.items.size); tabLabel('logs', 'Riwayat', logs.length);
     $('pending').setAttribute('aria-pressed', String(mode === 'pending')); $('logs').setAttribute('aria-pressed', String(mode === 'logs'));
     $('clear').textContent = mode === 'pending' ? 'Lewati semua' : 'Hapus riwayat';
@@ -224,7 +229,7 @@ input { accent-color:var(--accent); }
     const nextScope = JSON.stringify([state.bindingId, state.workspaceId, state.provider, state.conversationId, state.path]);
     const queueKey = [...queue.items.values()].map(item => [item.call.id, argsKey(item.call.args), item.state, item.error || '', item.deliveryPhase || '', item.fileAttached || '', item.formatted?.length || 0, Boolean(item.confirmed), Boolean(item.undone), Boolean(item.inserting), Boolean(item.sendDispatched), Boolean(item.pendingDraft), Boolean(item.preview), Boolean(item.result), Boolean(item.result?.ok), item.result?.error || '']);
     const logsKey = `${logs.length}:${logs[0]?.call?.id || ''}:${logs.map(l => l.undone ? 1 : 0).join('')}`;
-    const nextBodyKey = JSON.stringify([nextScope, Boolean(state.bound), mode, diagnosticsOpen && !state.bound ? diagText : diagnosticsOpen, selectorWarn, p, Boolean(state.allowGitWrite), auto.paused, auto.pauseKind, auto.reason || '', auto.waiting?.kind || '', auto.waiting?.reason || '', queueKey, logsKey]);
+    const nextBodyKey = JSON.stringify([nextScope, Boolean(state.bound), serverOffline, state.serverError || '', mode, diagnosticsOpen && !state.bound ? diagText : diagnosticsOpen, selectorWarn, manualReads.length, p, Boolean(state.allowGitWrite), auto.paused, auto.pauseKind, auto.reason || '', auto.waiting?.kind || '', auto.waiting?.reason || '', queueKey, logsKey]);
     if (nextBodyKey === lastBodyKey) {
       for (const badge of $('body').querySelectorAll('.badge[data-elapsed-for]')) {
         const item = queue.items.get(badge.dataset.elapsedFor);
@@ -263,12 +268,25 @@ input { accent-color:var(--accent); }
       restoreBody(savedView);
       return;
     }
+    if (serverOffline) {
+      const offlineWarn = el('p', state.serverError || 'Server lokal offline atau sesi berubah. Jalankan server lalu cek di popup ekstensi.', 'selector-warn');
+      offlineWarn.setAttribute('role', 'status');
+      body.append(offlineWarn);
+    }
     if (selectorWarn) {
       const warn = el('p', selectorWarn, 'selector-warn');
       warn.setAttribute('role', 'status');
       body.append(warn);
     }
     if (mode === 'pending') {
+      if (manualReads.length >= 2 && actions.runReads) {
+        const batchBar = el('div', undefined, 'batch-bar');
+        batchBar.append(
+          el('span', `${manualReads.length} permintaan baca menunggu persetujuan`, 'muted'),
+          button(`Jalankan ${manualReads.length} baca`, () => actions.runReads(manualReads), 'blue'),
+        );
+        body.append(batchBar);
+      }
       if (!queue.items.size) body.append(el('p', logs.length ? 'Siap menerima permintaan berikutnya dari AI.' : 'Siap. Klik Prompt di atas, lalu tempel bersama tugasmu di chat.', 'empty'));
       for (const item of [...queue.items.values()].reverse()) {
         const failed = item.result ? !item.result.ok : item.state === 'ERROR';

@@ -562,7 +562,14 @@ case "${1:-}" in
   logs)    view_logs "${2:-}"; exit $? ;;
   config)  configure_settings; exit $? ;;
   install-native-host) load_config; exec node "$SCRIPT_DIR/server/native-host.mjs" --install --ext-id "${2:-$EXT_IDS}" ;;
+  uninstall-native-host) exec node "$SCRIPT_DIR/server/native-host.mjs" --uninstall ;;
   mcp)     shift; exec node "$SCRIPT_DIR/server/mcp.mjs" "$@" ;;
+  mcp-config)
+    ws_dir="${2:-$PWD}"
+    ws_dir="$(expand_path "$ws_dir")"
+    ws_dir="$(cd -P "$ws_dir" 2>/dev/null && pwd || echo "$ws_dir")"
+    node -e 'const [ws, entry] = process.argv.slice(1); console.log(JSON.stringify({ mcpServers: { "zero-trust-bridge": { command: process.execPath, args: [entry, "--workspace", ws] } } }, null, 2));' "$ws_dir" "$SCRIPT_DIR/server/mcp.mjs"
+    exit 0 ;;
 esac
 
 # --- Menu Interaktif Multi-Workspace ---

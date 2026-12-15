@@ -84,12 +84,12 @@
     while (logs.length > 1 && JSON.stringify(logs).length > 700000) logs.pop();
     persist();
   }
-  async function sync() {
+  async function sync({ checkHealth = false } = {}) {
     if (syncing) { syncAgain = true; return; }
     syncing = true;
     try {
       const sequence = ++syncSequence;
-      const res = await ZT.message({ type: 'GET_TAB_STATE' });
+      const res = await ZT.message({ type: 'GET_TAB_STATE', ...(checkHealth ? { checkHealth: true } : {}) });
       if (sequence !== syncSequence) return;
       if (!res.ok) { switching = true; auto.pause(res.error); notice(res.error); render(); return; }
       const previousState = state;
@@ -613,6 +613,14 @@
       render();
     },
     prepare, run: async item => { auto.steps = 0; await ZT.message({ type: 'RESET_AUTO_STEPS', context: item.context }); const ok = await run(item); if (ok) processAuto(); return ok; },
+    runReads: async items => {
+      auto.steps = 0;
+      await ZT.message({ type: 'RESET_AUTO_STEPS', context: context() });
+      for (const item of items) {
+        if (valid(item) && item.state === 'PENDING' && ZT.readTools.has(item.call.tool)) await run(item);
+      }
+      processAuto();
+    },
     insert: async item => { auto.steps = 0; await ZT.message({ type: 'RESET_AUTO_STEPS', context: item.context }); return insert(item); }, copy,
     reinsert: async entry => {
       const expected = identity(state);
@@ -740,10 +748,17 @@
       }
     }
     if (auto.waiting && !auto.paused && (!auto.waiting.nextAt || auto.waiting.nextAt <= Date.now())) processAuto();
+    if (document.visibilityState !== 'hidden' && Date.now() - lastHealthSyncAt >= 15000) {
+      lastHealthSyncAt = Date.now();
+      sync({ checkHealth: true });
+    }
   }, 500);
+  let lastHealthSyncAt = 0;
   function wakeDelivery() {
     updateAttention();
-    if (document.visibilityState === 'hidden' || switching || auto.paused || !state.bound) return;
+    if (document.visibilityState === 'hidden' || switching || !state.bound) return;
+    if (Date.now() - lastHealthSyncAt >= 10000) { lastHealthSyncAt = Date.now(); sync({ checkHealth: true }); }
+    if (auto.paused) return;
     if (auto.waiting) auto.waiting.nextAt = 0;
     lastProgressCheck = 0;
     scan(); processAuto();

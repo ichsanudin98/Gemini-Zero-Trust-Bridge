@@ -2,12 +2,14 @@ import path from 'node:path';
 
 const JS_LIKE = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts', '.svelte', '.vue']);
 const C_LIKE = new Set(['.java', '.kt', '.kts', '.dart', '.cs', '.php', '.swift', '.scala', '.c', '.cc', '.cpp', '.h', '.hpp']);
+const SH_LIKE = new Set(['.sh', '.bash', '.zsh']);
 const JS_KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'with', 'return', 'else', 'do', 'try', 'throw', 'typeof', 'await', 'new']);
 
 export function extractOutline(text, filePath = '') {
   const ext = path.extname(String(filePath)).toLowerCase();
   const lines = String(text || '').split(/\r?\n/);
   const items = [];
+  let jsonKeyIndent = null;
   const push = (line, kind, name) => {
     const clean = String(name || '').trim().slice(0, 80);
     if (clean) items.push({ line, kind, name: clean });
@@ -24,7 +26,47 @@ export function extractOutline(text, filePath = '') {
       continue;
     }
 
+    if (SH_LIKE.has(ext)) {
+      if (trimmed.startsWith('#')) continue;
+      const fn = /^(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{?$/.exec(trimmed)
+        || /^function\s+([A-Za-z_][\w-]*)\b/.exec(trimmed);
+      if (fn) push(i + 1, 'fn', fn[1]);
+      continue;
+    }
+
+    if (ext === '.sql') {
+      if (trimmed.startsWith('--') || trimmed.startsWith('#')) continue;
+      const ddl = /^create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+|unique\s+)?(table|view|materialized\s+view|function|procedure|index|trigger|type)\s+(?:if\s+not\s+exists\s+)?(["`\w.]+)/i.exec(trimmed);
+      if (ddl) push(i + 1, ddl[1].toLowerCase().replace(/\s+/g, '_'), ddl[2].replace(/["`]/g, ''));
+      continue;
+    }
+
+    if (ext === '.toml') {
+      if (trimmed.startsWith('#')) continue;
+      const sec = /^\[{1,2}([^[\]]+)\]{1,2}/.exec(trimmed);
+      if (sec) push(i + 1, 'section', sec[1]);
+      continue;
+    }
+
+    if (ext === '.yaml' || ext === '.yml') {
+      if (trimmed.startsWith('#') || /^\s/.test(raw)) continue;
+      const key = /^([A-Za-z_][\w.-]*):(?:\s|$)/.exec(raw);
+      if (key) push(i + 1, 'key', key[1]);
+      continue;
+    }
+
+    if (ext === '.json') {
+      const indent = raw.length - raw.trimStart().length;
+      const key = /^"([^"\\]{1,80})"\s*:/.exec(trimmed);
+      if (key && indent > 0) {
+        if (jsonKeyIndent === null) jsonKeyIndent = indent;
+        if (indent === jsonKeyIndent) push(i + 1, 'key', key[1]);
+      }
+      continue;
+    }
+
     if (ext === '.py' || ext === '.pyi') {
+      if (trimmed.startsWith('#')) continue;
       const fn = /^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/.exec(trimmed);
       if (fn) { push(i + 1, 'def', fn[1]); continue; }
       const cls = /^class\s+([A-Za-z_]\w*)/.exec(trimmed);

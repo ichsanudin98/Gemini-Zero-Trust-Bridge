@@ -338,5 +338,13 @@ test('background streams command tail, refuses auto delete_file, and supports na
   assert.equal(stopped.ok, true);
   assert.equal(stopped.stopped, true);
   assert.equal((await localStop.state(1)).bound, false);
+
+  const live = harness();
+  await live.connect(1);
+  assert.equal((await live.state(1)).serverOnline, true);
+  live.intercept(async url => url.endsWith('/health') ? { ok: false, error: 'Koneksi ke server lokal gagal.' } : null);
+  const offlineRes = await live.send({ type: 'GET_TAB_STATE', checkHealth: true }, live.sender(1));
+  assert.equal(offlineRes.state.serverOnline, false);
+  assert.match(offlineRes.state.serverError, /gagal/);
 });
 

@@ -658,6 +658,29 @@ test('POST /config accepts rust toolchain, blocks bun eval and uv --with, and /h
   const uvWith = await f.execute('run_command', { command: 'uv', args: ['run', '--with', 'evilpkg', 'pytest'] });
   assert.equal(uvWith.ok, false);
   assert.match(uvWith.error, /Paket eksternal pada uv/);
+
+  fs.writeFileSync(path.join(f.root, 'deploy.sh'), '#!/usr/bin/env bash\nbuild_app() {\n  echo hi\n}\nfunction clean_up {\n  echo clean\n}\n');
+  fs.writeFileSync(path.join(f.root, 'schema.sql'), '-- comment\nCREATE TABLE IF NOT EXISTS users (\n  id INT\n);\nCREATE OR REPLACE FUNCTION get_user() RETURNS INT AS $$\n');
+  fs.writeFileSync(path.join(f.root, 'Cargo.toml'), '[package]\nname = "demo"\n[dependencies]\nserde = "1"\n');
+  fs.writeFileSync(path.join(f.root, 'config.yaml'), '# top\nservice:\n  port: 80\nlogging:\n  level: info\n');
+  fs.writeFileSync(path.join(f.root, 'pkg.json'), '{\n  "name": "demo",\n  "scripts": {\n    "test": "node"\n  }\n}\n');
+  const shOut = await f.execute('file_outline', { filePath: 'deploy.sh' });
+  assert(shOut.output.includes('L2: fn build_app') && shOut.output.includes('L5: fn clean_up'), shOut.output);
+  const sqlOut = await f.execute('file_outline', { filePath: 'schema.sql' });
+  assert(sqlOut.output.includes('L2: table users') && sqlOut.output.includes('L5: function get_user'), sqlOut.output);
+  const tomlOut = await f.execute('file_outline', { filePath: 'Cargo.toml' });
+  assert(tomlOut.output.includes('L1: section package') && tomlOut.output.includes('L3: section dependencies'), tomlOut.output);
+  const yamlOut = await f.execute('file_outline', { filePath: 'config.yaml' });
+  assert(yamlOut.output.includes('L2: key service') && yamlOut.output.includes('L4: key logging') && !yamlOut.output.includes('port'), yamlOut.output);
+  const jsonOut = await f.execute('file_outline', { filePath: 'pkg.json' });
+  assert(jsonOut.output.includes('L2: key name') && jsonOut.output.includes('L3: key scripts') && !jsonOut.output.includes('L4: key test'), jsonOut.output);
+
+  if (process.platform !== 'win32') {
+    const cfgOut = spawnSync('bash', ['./zt-bridge.sh', 'mcp-config', f.root], { cwd: process.cwd(), encoding: 'utf8' });
+    assert.equal(cfgOut.status, 0, cfgOut.stderr);
+    const parsed = JSON.parse(cfgOut.stdout);
+    assert(parsed.mcpServers['zero-trust-bridge'].args.includes('--workspace'));
+  }
 });
 
 

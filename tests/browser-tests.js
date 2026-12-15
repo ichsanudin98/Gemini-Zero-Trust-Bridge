@@ -576,6 +576,24 @@
       }
       assert(!w.fixture.shadow.querySelector('.selector-warn'), 'selector warning did not clear after restoring editor');
     });
+    await check(`${provider}: manual batch read button runs all pending read requests in one click`, async () => {
+      w.fixture.actions.clear('pending');
+      w.fixture.setPolicy(w.ZT.modePolicy('manual'));
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const before = w.fixture.executions;
+      w.fixture.addUser('two manual reads');
+      const node = w.fixture.addAssistant({ id: 'man_read_1', tool: 'read_file', args: { filePath: 'one.js' } });
+      const pre = doc.createElement('pre'), code = doc.createElement('code');
+      code.textContent = JSON.stringify({ __agent_bridge__: 'v1', id: 'man_read_2', tool: 'list_files', args: {} });
+      pre.append(code); node.append(pre);
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && !w.fixture.shadow.querySelector('.batch-bar button')) await new Promise(resolve => setTimeout(resolve, 50));
+      const batchBtn = w.fixture.shadow.querySelector('.batch-bar button');
+      assert(batchBtn && batchBtn.textContent.includes('Jalankan 2 baca'), 'manual batch read button missing');
+      await w.fixture.actions.runReads([...w.fixture.view.queue.items.values()]);
+      assert(w.fixture.executions === before + 2, `expected 2 manual batch reads, got ${w.fixture.executions - before}`);
+      w.fixture.actions.clear('pending');
+    });
   }
   document.title = `${failed ? 'FAIL' : 'PASS'}: ${passed} browser checks`;
   output.className = failed ? 'fail' : 'pass';
