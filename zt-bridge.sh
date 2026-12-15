@@ -629,6 +629,43 @@ create_github_release() {
     "${pre_flag[@]}"
 }
 
+interactive_release_menu() {
+  local version branch
+  version="$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).version)" "$SCRIPT_DIR/extension/manifest.json")"
+  branch="$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "unknown")"
+
+  echo -e "\n${CYAN}--- Bundle & GitHub Release ---${NC}"
+  echo -e " Branch aktif : ${CYAN}$branch${NC}"
+  echo -e " Versi        : ${CYAN}v$version${NC}"
+  echo " 1) GitHub Pre-release (cocok untuk branch non-main)"
+  echo " 2) GitHub Release (stabil)"
+  echo " 3) Pack bundle lokal saja (.zip & .tar.gz)"
+  echo " 0) Kembali"
+  read -r -p "Pilih [0-3]: " r_choice || return 0
+
+  case "$r_choice" in
+    1|2)
+      local mode="prerelease"
+      [ "$r_choice" = "2" ] && mode="release"
+      local default_tag="v${version}"
+      local tag_input
+      read -r -p "Tag release [${default_tag}]: " tag_input
+      create_github_release "$mode" "${tag_input:-$default_tag}"
+      ;;
+    3)
+      local out_input
+      read -r -p "Folder output [/tmp/ztb-dist]: " out_input
+      local out_dir
+      out_dir="$(expand_path "${out_input:-/tmp/ztb-dist}")"
+      pack_release_bundles "$out_dir" "$version"
+      echo -e "${GREEN}✅ Bundle dibuat di $out_dir:${NC}"
+      ls -1 "$out_dir"
+      ;;
+    0|"") return 0 ;;
+    *) echo -e "${RED}Pilihan tidak valid.${NC}" ;;
+  esac
+}
+
 # --- Mode Subcommand Langsung ---
 case "${1:-}" in
   start)   start_server 1 "${2:-}" "${3:-}"; exit $? ;;
@@ -647,16 +684,6 @@ case "${1:-}" in
     ws_dir="$(cd -P "$ws_dir" 2>/dev/null && pwd || echo "$ws_dir")"
     node -e 'const [ws, entry] = process.argv.slice(1); console.log(JSON.stringify({ mcpServers: { "zero-trust-bridge": { command: process.execPath, args: [entry, "--workspace", ws] } } }, null, 2));' "$ws_dir" "$SCRIPT_DIR/server/mcp.mjs"
     exit 0 ;;
-  pack)
-    ver="$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).version)" "$SCRIPT_DIR/extension/manifest.json")"
-    out="${2:-/tmp/ztb-dist}"
-    pack_release_bundles "$out" "$ver"
-    echo -e "${GREEN}✅ Bundle dibuat di $out:${NC}"
-    ls -1 "$out"
-    exit 0 ;;
-  release)
-    create_github_release "${2:-prerelease}" "${3:-}"
-    exit $? ;;
 esac
 
 # --- Menu Interaktif Multi-Workspace ---
@@ -693,9 +720,10 @@ while true; do
   echo " 6) Lihat Live Audit Log"
   echo " 7) Force Kill Semua Sesi Bridge Terkelola"
   echo " 8) Ubah Config Default (Ext ID, Port, Docker)"
+  echo " 9) Buat Bundle / GitHub Release (Pre-release / Release)"
   echo " 0) Keluar (semua server tetap jalan di background)"
   echo -e "${CYAN}--------------------------------------------------${NC}"
-  read -r -p "Pilih menu [0-8]: " choice || exit 0
+  read -r -p "Pilih menu [0-9]: " choice || exit 0
 
   case "$choice" in
     1) start_server 0 ;;
@@ -706,6 +734,7 @@ while true; do
     6) view_logs ;;
     7) force_kill_all ;;
     8) configure_settings ;;
+    9) interactive_release_menu ;;
     0) echo "Keluar dari menu."; exit 0 ;;
     *) echo -e "${RED}Pilihan tidak valid.${NC}" ;;
   esac
