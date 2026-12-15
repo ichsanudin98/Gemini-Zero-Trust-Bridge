@@ -33,7 +33,7 @@ export const sensitiveName = (name, isDir = false) => {
   const probe = low.replace(/(tokeniz|design[-_.]?tokens?)/g, '');
   return /(credential|token|secret|passwd|password|api[-_]?key|private[-_]?key|auth[-_]?key)/.test(probe);
 };
-export const ignoredDirs = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'target', '.gradle', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.cache', 'coverage', '.turbo', '.parcel-cache', '.output']);
+export const ignoredDirs = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.nuxt', '.svelte-kit', 'target', '.gradle', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.eggs', '.cache', 'coverage', '.turbo', '.parcel-cache', '.output']);
 export const MAX_FILE_BYTES = 1024 * 1024;
 
 export function workspace(root) {
@@ -89,7 +89,8 @@ export function workspace(root) {
     let visited = 0, scanLimited = false;
     function visit(dir, level) {
       if (level > depth || results.length >= limit) return;
-      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const e of entries) {
         if (++visited > 10000) { scanLimited = true; return; }
         if (results.length >= limit) break;
         if (sensitiveName(e.name, e.isDirectory()) || e.isSymbolicLink() || (e.isDirectory() && ignoredDirs.has(e.name))) continue;

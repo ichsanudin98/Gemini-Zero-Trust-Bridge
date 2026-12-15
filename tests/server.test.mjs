@@ -683,6 +683,21 @@ test('POST /config accepts rust toolchain, blocks bun eval and uv --with, and /h
   }
 });
 
+test('list_files sorts entries deterministically and ignores modern framework/python cache dirs', async (t) => {
+  const f = await fixture(t);
+  fs.writeFileSync(path.join(f.root, 'z_last.txt'), 'last\n');
+  fs.writeFileSync(path.join(f.root, 'a_first.txt'), 'first\n');
+  fs.mkdirSync(path.join(f.root, '.svelte-kit'), { recursive: true });
+  fs.writeFileSync(path.join(f.root, '.svelte-kit', 'generated.js'), 'export {};\n');
+
+  const out = await f.execute('list_files', {});
+  assert.equal(out.ok, true, out.output);
+  const lines = out.output.split('\n').filter(Boolean);
+  assert(lines.includes('a_first.txt') && lines.includes('z_last.txt'), out.output);
+  assert(lines.indexOf('a_first.txt') < lines.indexOf('z_last.txt'), out.output);
+  assert(!lines.some((line) => line.includes('.svelte-kit')), out.output);
+});
+
 
 
 
