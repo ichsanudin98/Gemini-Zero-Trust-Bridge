@@ -233,6 +233,42 @@ export function installNativeManifest({
   return { manifest, written };
 }
 
+export function uninstallNativeManifest({
+  configHome,
+  platform = process.platform,
+  writeRegistry = platform === 'win32',
+} = {}) {
+  const removed = [];
+  if (platform === 'win32') {
+    const baseDir = configHome || process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const targetDir = path.join(baseDir, 'ZeroTrustBridge');
+    for (const file of [path.join(targetDir, `${NATIVE_HOST_NAME}.json`), path.join(targetDir, 'native-host-launcher.cmd')]) {
+      if (fs.existsSync(file)) { fs.unlinkSync(file); removed.push(file); }
+    }
+    if (writeRegistry) {
+      for (const key of [
+        `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+        `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${NATIVE_HOST_NAME}`,
+      ]) {
+        spawnSync('reg', ['delete', key, '/f'], { encoding: 'utf8' });
+      }
+    }
+    return { removed };
+  }
+  const home = os.homedir();
+  const root = configHome || (platform === 'darwin'
+    ? path.join(home, 'Library', 'Application Support')
+    : process.env.XDG_CONFIG_HOME || path.join(home, '.config'));
+  const browsers = platform === 'darwin'
+    ? ['Google/Chrome', 'Chromium', 'BraveSoftware/Brave-Browser', 'Microsoft Edge']
+    : ['google-chrome', 'chromium', 'BraveSoftware/Brave-Browser', 'microsoft-edge'];
+  for (const browser of browsers) {
+    const file = path.join(root, browser, 'NativeMessagingHosts', `${NATIVE_HOST_NAME}.json`);
+    if (fs.existsSync(file)) { fs.unlinkSync(file); removed.push(file); }
+  }
+  return { removed };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   if (process.argv.includes('--install')) {
     const idx = process.argv.indexOf('--ext-id');
@@ -244,6 +280,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       console.error(err.message);
       process.exitCode = 1;
     }
+  } else if (process.argv.includes('--uninstall')) {
+    try {
+      const { removed } = uninstallNativeManifest();
+      console.log(removed.length
+        ? `Native messaging host dihapus:\n${removed.map(f => `  - ${f}`).join('\n')}`
+        : `Tidak ada manifest ${NATIVE_HOST_NAME} yang ditemukan.`);
+    } catch (err) {
+      console.error(err.message);
+      process.exitCode = 1;
+    }
   } else {
     const originMatch = /^chrome-extension:\/\/([a-p]{32})\/?$/.exec(process.argv[2] || '');
     const callerExtId = originMatch ? originMatch[1] : null;
@@ -251,7 +297,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const feed = createNativeReader(async msg => {
       try {
         if (msg?.action === 'ping') {
-          reply({ ok: true, name: NATIVE_HOST_NAME, version: '2.7.4', platform: process.platform });
+          reply({ ok: true, name: NATIVE_HOST_NAME, version: '2.8.0', platform: process.platform });
           process.exit(0);
         }
         if (msg?.action === 'launch') {

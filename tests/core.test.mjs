@@ -273,4 +273,26 @@ test('promptWithSkills formats compact bootstrap summary and errorHint covers mo
   assert.match(z.errorHint('Native host belum terpasang.'), /installer native host/i);
 });
 
+test('expanded toolchain policies classify pnpm/yarn/bun/uv/ruff/cargo tasks vs installs and handoff redacts diffStat', () => {
+  const z = core();
+  assert.equal(z.commandKind({ tool: 'run_command', args: { command: 'pnpm', args: ['run', 'test'] } }), 'task');
+  assert.equal(z.commandKind({ tool: 'run_command', args: { command: 'yarn', args: ['build'] } }), 'task');
+  assert.equal(z.commandKind({ tool: 'run_command', args: { command: 'bun', args: ['test', 'src/a.test.ts'] } }), 'task');
+  assert.equal(z.commandKind({ tool: 'run_command', args: { command: 'bun', args: ['add', 'lodash'] } }), 'manual');
+  assert.equal(z.commandKind({ tool: 'run_command', args: { command: 'uv', args: ['run', 'pytest', '-q'] } }), 'task');
+  assert.equal(z.commandKind({ tool: 'run_command', args: { command: 'uv', args: ['pip', 'install', 'x'] } }), 'manual');
+  assert.equal(z.commandKind({ tool: 'run_command', args: { command: 'ruff', args: ['check', 'src'] } }), 'task');
+  assert.equal(z.commandKind({ tool: 'run_command', args: { command: 'cargo', args: ['clippy', '--all-targets'] } }), 'task');
+  assert.equal(z.commandKind({ tool: 'run_command', args: { command: 'cargo', args: ['install', 'ripgrep'] } }), 'manual');
+  assert.equal(z.commandChain('cargo'), 'rust');
+  assert.equal(z.commandChain('pnpm'), 'node');
+  assert.equal(z.commandChain('uv'), 'python');
+
+  const h = z.handoff({ provider: 'gemini', workspace: 'ws', diffStat: 'src/a.js | 5 ++---\nBearer superSecret1234', turns: [] });
+  assert.match(h, /Diff stat lokal:/);
+  assert.match(h, /src\/a\.js \| 5 \+\+---/);
+  assert.doesNotMatch(h, /superSecret1234/);
+  assert(h.length <= 6200);
+});
+
 

@@ -597,7 +597,7 @@
       }
       const handsOffFiles = (ctx?.dirtyFiles || []).filter(file => !touched.has(file));
       const label = (ZT.HANDOFF_MODES?.[mode] || ZT.HANDOFF_MODES?.handoff)?.label || 'Handoff';
-      await navigator.clipboard.writeText(ZT.handoff({ prompt, progress, mode, handsOffFiles, provider: adapter.name, workspace: state.workspace, notes, logs, turns: adapter.turns() }));
+      await navigator.clipboard.writeText(ZT.handoff({ prompt, progress, mode, handsOffFiles, diffStat: ctx?.diffStat || '', provider: adapter.name, workspace: state.workspace, notes, logs, turns: adapter.turns() }));
       notice(`Handoff (${label}) disalin. Paste di tab tujuan dengan workspace yang sama.`, { transient: true });
     },
     notes: async value => { notes = value; const res = await persist({ saveNotes: true }); if (res?.ok) notice('Catatan disimpan.', { transient: true }); else if (!state.bound) notice('Bind workspace sebelum menyimpan catatan.'); },

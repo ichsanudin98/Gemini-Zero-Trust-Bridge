@@ -51,10 +51,11 @@
       <label class="check"><input id="terminalEnabled" type="checkbox"><span>Terminal proyek</span></label>
       <div id="toolchainOptions" class="indent" hidden>
         <p class="hint">Pilih satu atau beberapa toolchain:</p>
-        <label class="check"><input type="checkbox" data-toolchain="node"><span>Node.js <span class="muted">· npm, npx, node</span></span></label>
-        <label class="check"><input type="checkbox" data-toolchain="python"><span>Python <span class="muted">· python3, pytest</span></span></label>
+        <label class="check"><input type="checkbox" data-toolchain="node"><span>Node.js <span class="muted">· npm, npx, pnpm, yarn, bun</span></span></label>
+        <label class="check"><input type="checkbox" data-toolchain="python"><span>Python <span class="muted">· python3, pytest, uv, ruff</span></span></label>
         <label class="check"><input type="checkbox" data-toolchain="go"><span>Go</span></label>
         <label class="check"><input type="checkbox" data-toolchain="gradle"><span>Gradle <span class="muted">· ./gradlew</span></span></label>
+        <label class="check"><input type="checkbox" data-toolchain="rust"><span>Rust <span class="muted">· cargo</span></span></label>
         <p class="hint">Perintah rutin dapat berjalan otomatis pada mode Baca + edit; perintah lainnya meminta persetujuan. Tanpa Docker, skrip berjalan dengan hak pengguna komputer.</p>
       </div>
     </fieldset>
@@ -72,9 +73,15 @@
       <div id="nativeBox">
         <label for="nativeWorkspace">Buka otomatis dari folder (opsional)</label>
         <div class="row">
-          <input id="nativeWorkspace" type="text" autocomplete="off" spellcheck="false" class="grow" placeholder="/path/ke/workspace">
+          <input id="nativeWorkspace" type="text" list="recentWorkspaces" autocomplete="off" spellcheck="false" class="grow" placeholder="/path/ke/workspace">
+          <datalist id="recentWorkspaces"></datalist>
           <button id="nativeLaunch" type="button" class="subtle">Buka</button>
         </div>
+        <div class="row">
+          <input id="nativeDocker" type="text" autocomplete="off" spellcheck="false" class="grow" placeholder="Docker image opsional (kosong = host)">
+          <button id="checkNative" type="button" class="text-button">Cek launcher</button>
+        </div>
+        <p id="nativeStatus" class="hint" hidden></p>
         <p class="hint">Atau tempel kode koneksi dari terminal:</p>
       </div>
       <label for="connectionCode">Kode koneksi</label>

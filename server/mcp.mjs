@@ -31,6 +31,22 @@ const MCP_TOOLS = [
   { name: 'run_command', description: 'Run an allowlisted command (git/ls + enabled toolchains) with output redaction.', annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }, inputSchema: { type: 'object', required: ['command'], properties: { command: { type: 'string' }, args: { type: 'array', items: { type: 'string' } } } } },
 ];
 
+const MCP_RESOURCES = [
+  { uri: 'ztbridge://workspace/overview', name: 'Workspace Overview', description: 'Workspace name, Git branch, dirty file count, and depth-1 entries.', mimeType: 'application/json' },
+  { uri: 'ztbridge://workspace/progress', name: 'Shared Progress Journal', description: 'Latest workspace progress cursor, checkpoint, and recent events.', mimeType: 'application/json' },
+  { uri: 'ztbridge://skills/catalog', name: 'Local Skills Catalog', description: 'Discovered local SKILL.md metadata entries.', mimeType: 'application/json' },
+];
+
+const MCP_RESOURCE_TEMPLATES = [
+  { uriTemplate: 'ztbridge://skills/{skillId}', name: 'Local Skill Content', description: 'Read SKILL.md for a discovered local skill ID.', mimeType: 'text/markdown' },
+];
+
+const MCP_PROMPTS = [
+  { name: 'handoff', description: 'Continue work from shared workspace progress and .ai-handoff.md.', arguments: [{ name: 'notes', description: 'Optional task notes', required: false }] },
+  { name: 'second-opinion', description: 'Audit code or recent edits critically without modifying files.', arguments: [{ name: 'focus', description: 'Target files or concern to inspect', required: false }] },
+  { name: 'review-diff', description: 'Review dirty workspace changes, propose fixes, and verify.', arguments: [{ name: 'target', description: 'Optional file or test scope', required: false }] },
+];
+
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const MUTATIONS = new Set(['patch_file', 'write_file', 'move_file', 'delete_file']);
 
@@ -158,6 +174,53 @@ export function createMcpServer({
     throw new Error(`Tool tidak dikenal: ${name}`);
   }
 
+  async function readResource(uri) {
+    if (uri === 'ztbridge://workspace/overview') {
+      const [branch, dirty] = await Promise.all([cli.branchName(), cli.dirtyFiles()]);
+      const topEntries = ws.walk('.', { depth: 1, limit: 25 }).map(entry => entry.relative + (entry.directory ? '/' : ''));
+      return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify({ workspace: path.basename(ws.root), workspaceId: ws.id, branch, dirtyCount: dirty.length, topEntries }) }] };
+    }
+    if (uri === 'ztbridge://workspace/progress') {
+      return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(progress.snapshot(undefined, ctx())) }] };
+    }
+    if (uri === 'ztbridge://skills/catalog') {
+      return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(skills.list({})) }] };
+    }
+    const skillMatch = /^ztbridge:\/\/skills\/(skill-[a-f0-9]{24})$/.exec(uri);
+    if (skillMatch) {
+      const res = skills.read({ skillId: skillMatch[1] });
+      return { contents: [{ uri, mimeType: 'text/markdown', text: res.output }] };
+    }
+    return null;
+  }
+
+  function getPrompt(name, rawArgs) {
+    const args = object(rawArgs) ? rawArgs : {};
+    const clean = (val) => ZT.redactText(String(val || '').trim().slice(0, 500));
+    if (name === 'handoff') {
+      const notes = clean(args.notes);
+      return {
+        description: MCP_PROMPTS[0].description,
+        messages: [{ role: 'user', content: { type: 'text', text: `Lanjutkan pekerjaan di workspace ${path.basename(ws.root)}. Baca resource/tool read_progress dan .ai-handoff.md terlebih dahulu lalu verifikasi status file/Git sebelum mengedit.${notes ? `\nCatatan: ${notes}` : ''}` } }],
+      };
+    }
+    if (name === 'second-opinion') {
+      const focus = clean(args.focus);
+      return {
+        description: MCP_PROMPTS[1].description,
+        messages: [{ role: 'user', content: { type: 'text', text: `Berikan Second Opinion & audit kritis untuk workspace ${path.basename(ws.root)}: cari bug, race condition, edge-case, atau celah keamanan berurut prioritas. Jangan ubah file.${focus ? `\nFokus: ${focus}` : ''}` } }],
+      };
+    }
+    if (name === 'review-diff') {
+      const target = clean(args.target);
+      return {
+        description: MCP_PROMPTS[2].description,
+        messages: [{ role: 'user', content: { type: 'text', text: `Tinjau perubahan lokal pada workspace ${path.basename(ws.root)}, identifikasi bug paling kritis, ajukan perbaikan aman dengan preview/hash check, lalu verifikasi dengan test terkait.${target ? `\nScope: ${target}` : ''}` } }],
+      };
+    }
+    return null;
+  }
+
   async function handleMessage(msg) {
     if (!object(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
       if (msg && msg.id !== undefined) return { jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: 'Invalid Request' } };
@@ -172,8 +235,8 @@ export function createMcpServer({
           id: msg.id,
           result: {
             protocolVersion: '2024-11-05',
-            capabilities: { tools: {} },
-            serverInfo: { name: 'zero-trust-bridge', version: '2.7.4' },
+            capabilities: { tools: {}, resources: {}, prompts: {} },
+            serverInfo: { name: 'zero-trust-bridge', version: '2.8.0' },
           },
         };
       }
@@ -188,6 +251,32 @@ export function createMcpServer({
         } catch (err) {
           return { jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text: err.message }] } };
         }
+      }
+      if (msg.method === 'resources/list') {
+        const catalog = skills.list({ limit: 30 });
+        const skillResources = (catalog.skills || []).map(s => ({
+          uri: `ztbridge://skills/${s.id}`,
+          name: `Skill: ${s.name}`,
+          description: s.description || 'Local SKILL.md bundle',
+          mimeType: 'text/markdown',
+        }));
+        return { jsonrpc: '2.0', id: msg.id, result: { resources: [...MCP_RESOURCES, ...skillResources] } };
+      }
+      if (msg.method === 'resources/templates/list') return { jsonrpc: '2.0', id: msg.id, result: { resourceTemplates: MCP_RESOURCE_TEMPLATES } };
+      if (msg.method === 'resources/read') {
+        const uri = msg.params?.uri;
+        if (typeof uri !== 'string' || !uri) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'params.uri wajib diisi.' } };
+        const result = await readResource(uri);
+        if (!result) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: `Resource tidak dikenal: ${uri}` } };
+        return { jsonrpc: '2.0', id: msg.id, result };
+      }
+      if (msg.method === 'prompts/list') return { jsonrpc: '2.0', id: msg.id, result: { prompts: MCP_PROMPTS } };
+      if (msg.method === 'prompts/get') {
+        const name = msg.params?.name;
+        if (typeof name !== 'string' || !name) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'params.name wajib diisi.' } };
+        const result = getPrompt(name, msg.params?.arguments);
+        if (!result) return { jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: `Prompt tidak dikenal: ${name}` } };
+        return { jsonrpc: '2.0', id: msg.id, result };
       }
       return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${msg.method}` } };
     } catch (err) {
@@ -206,9 +295,10 @@ export function createMcpServer({
 export function createMcpHttpHandler(mcp, { token = null, expectedHost = null } = {}) {
   const tokenBuf = token ? Buffer.from(`Bearer ${token}`) : null;
   const MAX_HTTP_BODY = 2 * 1024 * 1024;
-  function send(res, code, body) {
+  const sessions = new Set();
+  function send(res, code, body, extraHeaders = {}) {
     if (res.destroyed || res.writableEnded) return;
-    const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+    const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...extraHeaders };
     if (body === null) { res.writeHead(code, headers); res.end(); return; }
     res.writeHead(code, { ...headers, 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(body));
@@ -229,9 +319,16 @@ export function createMcpHttpHandler(mcp, { token = null, expectedHost = null } 
       if (req.url !== '/mcp' && req.url !== '/') {
         return send(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32601, message: 'Endpoint tidak ditemukan.' } });
       }
+      const reqSessionId = req.headers['mcp-session-id'];
+      if (req.method === 'DELETE') {
+        if (typeof reqSessionId === 'string' && !sessions.delete(reqSessionId)) {
+          return send(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Sesi MCP tidak ditemukan.' } });
+        }
+        return send(res, 200, { jsonrpc: '2.0', result: { closed: true } });
+      }
       if (req.method !== 'POST') {
-        res.setHeader('Allow', 'POST');
-        return send(res, 405, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Gunakan POST.' } });
+        res.setHeader('Allow', 'POST, DELETE');
+        return send(res, 405, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Gunakan POST atau DELETE.' } });
       }
       let size = 0, chunks = [];
       for await (const chunk of req) {
@@ -242,8 +339,19 @@ export function createMcpHttpHandler(mcp, { token = null, expectedHost = null } 
       let msg;
       try { msg = JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'); }
       catch { return send(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
+      let extraHeaders = {};
+      if (msg?.method === 'initialize') {
+        const sid = crypto.randomUUID();
+        sessions.add(sid);
+        if (sessions.size > 200) sessions.delete(sessions.values().next().value);
+        extraHeaders = { 'Mcp-Session-Id': sid };
+      } else if (typeof reqSessionId === 'string' && !sessions.has(reqSessionId)) {
+        return send(res, 404, { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Sesi MCP tidak valid atau sudah ditutup.' } });
+      } else if (typeof reqSessionId === 'string') {
+        extraHeaders = { 'Mcp-Session-Id': reqSessionId };
+      }
       const reply = await mcp.handleMessage(msg);
-      return reply === null ? send(res, 202, null) : send(res, 200, reply);
+      return reply === null ? send(res, 202, null, extraHeaders) : send(res, 200, reply, extraHeaders);
     } catch (err) {
       return send(res, 500, { jsonrpc: '2.0', id: null, error: { code: -32603, message: err.message } });
     }
@@ -273,7 +381,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   let mcp, httpSrv;
   try {
     const root = get('--workspace');
-    if (!root) throw new Error('Usage: node server/mcp.mjs --workspace <PATH> [--allow-edit] [--toolchain node,python,go,gradle] [--git-write] [--docker IMAGE] [--command-timeout 30000] [--skills-dir PATH] [--http-port PORT]');
+    if (!root) throw new Error('Usage: node server/mcp.mjs --workspace <PATH> [--allow-edit] [--toolchain node,python,go,gradle,rust] [--git-write] [--docker IMAGE] [--command-timeout 30000] [--skills-dir PATH] [--http-port PORT]');
     const workspacePath = root.replace(/^~(?=$|[/\\])/, os.homedir());
     const extraSkills = [];
     for (let i = 2; i < process.argv.length; i++) if (process.argv[i] === '--skills-dir') {

@@ -103,17 +103,37 @@ test('MCP exposes annotations, supports undo_edit and regex search, and serves a
     fs.rmSync(temp, { recursive: true, force: true });
   });
 
-  const post = (body, headers = {}) => new Promise((resolve, reject) => {
-    const req = http.request(info.url, { method: 'POST', headers: { Authorization: `Bearer ${info.token}`, 'Content-Type': 'application/json', ...headers } }, res => {
-      let data = ''; res.on('data', c => data += c); res.on('end', () => resolve({ status: res.statusCode, body: data ? JSON.parse(data) : null }));
+  const post = (body, headers = {}, method = 'POST') => new Promise((resolve, reject) => {
+    const req = http.request(info.url, { method, headers: { Authorization: `Bearer ${info.token}`, 'Content-Type': 'application/json', ...headers } }, res => {
+      let data = ''; res.on('data', c => data += c); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: data ? JSON.parse(data) : null }));
     });
-    req.on('error', reject); req.end(JSON.stringify(body));
+    req.on('error', reject);
+    if (body !== null) req.end(JSON.stringify(body)); else req.end();
   });
 
   const unauth = await post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { Authorization: 'Bearer wrong' });
   assert.equal(unauth.status, 401);
   const badOrigin = await post({ jsonrpc: '2.0', id: 1, method: 'ping' }, { Origin: 'https://evil.test' });
   assert.equal(badOrigin.status, 403);
+
+  const init = await post({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} });
+  const sid = init.headers['mcp-session-id'];
+  assert.ok(sid && init.body.result.capabilities.resources && init.body.result.capabilities.prompts);
+
+  const resList = await post({ jsonrpc: '2.0', id: 11, method: 'resources/list' }, { 'Mcp-Session-Id': sid });
+  assert(resList.body.result.resources.some(r => r.uri === 'ztbridge://workspace/overview'));
+  const resRead = await post({ jsonrpc: '2.0', id: 12, method: 'resources/read', params: { uri: 'ztbridge://workspace/overview' } }, { 'Mcp-Session-Id': sid });
+  assert.equal(JSON.parse(resRead.body.result.contents[0].text).workspace, 'project');
+
+  const promptList = await post({ jsonrpc: '2.0', id: 13, method: 'prompts/list' }, { 'Mcp-Session-Id': sid });
+  assert(promptList.body.result.prompts.some(p => p.name === 'second-opinion'));
+  const promptGet = await post({ jsonrpc: '2.0', id: 14, method: 'prompts/get', params: { name: 'second-opinion', arguments: { focus: 'auth.js Bearer secretToken123' } } }, { 'Mcp-Session-Id': sid });
+  assert.doesNotMatch(promptGet.body.result.messages[0].content.text, /secretToken123/);
+
+  const delSession = await post(null, { 'Mcp-Session-Id': sid }, 'DELETE');
+  assert.equal(delSession.status, 200);
+  const afterClose = await post({ jsonrpc: '2.0', id: 15, method: 'ping' }, { 'Mcp-Session-Id': sid });
+  assert.equal(afterClose.status, 404);
 
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.equal(list.status, 200);

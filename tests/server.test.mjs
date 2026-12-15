@@ -636,6 +636,30 @@ test('resolveToolchainPath discovers version-manager bins, /bootstrap summarizes
   }
 });
 
+test('POST /config accepts rust toolchain, blocks bun eval and uv --with, and /handoff-context includes diffStat', async t => {
+  const f = await fixture(t);
+  f.git('init'); f.git('config', 'user.email', 't@example.com'); f.git('config', 'user.name', 'Test');
+  f.git('add', 'sample.txt'); f.git('commit', '-m', 'init');
+  fs.writeFileSync(path.join(f.root, 'sample.txt'), 'alpha\nbeta\ngamma\n');
+
+  const hctx = await f.post('/handoff-context', { context: f.call('read_progress', {}).context });
+  assert.equal(hctx.ok, true);
+  assert(hctx.dirtyFiles.includes('sample.txt'));
+  assert.match(hctx.diffStat, /sample\.txt\s*\|\s*1 \+/);
+
+  const cfg = await f.post('/config', { toolchains: ['node', 'python', 'rust'] });
+  assert.equal(cfg.ok, true);
+  assert(cfg.allowedCommands.includes('pnpm') && cfg.allowedCommands.includes('bun') && cfg.allowedCommands.includes('uv') && cfg.allowedCommands.includes('ruff') && cfg.allowedCommands.includes('cargo'));
+
+  const bunEval = await f.execute('run_command', { command: 'bun', args: ['-e', 'console.log(1)'] });
+  assert.equal(bunEval.ok, false);
+  assert.match(bunEval.error, /Inline eval Bun ditolak/);
+
+  const uvWith = await f.execute('run_command', { command: 'uv', args: ['run', '--with', 'evilpkg', 'pytest'] });
+  assert.equal(uvWith.ok, false);
+  assert.match(uvWith.error, /Paket eksternal pada uv/);
+});
+
 
 
 

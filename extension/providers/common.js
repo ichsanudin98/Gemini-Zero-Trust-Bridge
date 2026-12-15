@@ -47,7 +47,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
   const responseNodes = () => [...doc.querySelectorAll(config.responses)].filter(el => visible(el) && !el.parentElement?.closest(config.responses));
   const userNodes = () => [...doc.querySelectorAll(config.users)].filter(visible);
   const isEditor = (target) => { const el = editor(); return Boolean(el && (el === target || el.contains(target))); };
-  const BUILD_VERSION = globalThis.chrome?.runtime?.getManifest?.()?.version || '2.7.4';
+  const BUILD_VERSION = globalThis.chrome?.runtime?.getManifest?.()?.version || '2.8.0';
   const normalized = value => value.replace(/\r\n?/g, '\n').trim();
   let lastDeliveryDiagnostic = null, writeStrategy = 'none';
   const matchesDraft = (el, expected) => normalized(text(el)) === normalized(expected)

@@ -37,7 +37,7 @@ ZT.HANDOFF_MODES = {
     instruction: 'Tinjau hasil/perubahan terkait, identifikasi kekurangan atau bug paling kritis, lalu langsung ajukan perbaikan dan jalankan verifikasi/test yang relevan.',
   },
 };
-ZT.handoff = ({ provider, workspace, mode = 'handoff', handsOffFiles = [], notes = '', logs = [], turns = [], prompt = ZT.prompt, progress }) => {
+ZT.handoff = ({ provider, workspace, mode = 'handoff', handsOffFiles = [], diffStat = '', notes = '', logs = [], turns = [], prompt = ZT.prompt, progress }) => {
   const redact = ZT.redactText || (value => String(value || ''));
   const shorten = (value, limit) => value.length <= limit ? value : limit < 11 ? value.slice(0, limit) : `${value.slice(0, limit - 11)}…[dipotong]`;
   const recent = logs.slice(0, 6).reverse().map(l => `- ${l.status} ${l.call.tool}: ${shorten(redact(ZT.target(l.call)), 100)}`).join('\n');
@@ -55,10 +55,11 @@ ZT.handoff = ({ provider, workspace, mode = 'handoff', handsOffFiles = [], notes
   const handsOff = list.length
     ? `Hands-off (perubahan di luar sesi ini—jangan ubah/stage): ${list.slice(0, 12).join(', ')}${list.length > 12 ? ` (+${list.length - 12} lainnya)` : ''}\n`
     : '';
-  const shared = progress?.cursor ? `Progres bersama terbaru (utamakan dibanding catatan chat lama; baca read_progress untuk rincian):\n${shorten(redact(ZT.progressText(progress)), Math.max(0, 6200 - prefix.length - handsOff.length - footer.length - 500))}\n` : '';
-  const noteBudget = Math.min(4000, Math.max(0, 6200 - prefix.length - handsOff.length - shared.length - footer.length - 700));
+  const cleanStat = typeof diffStat === 'string' && diffStat.trim() ? `Diff stat lokal:\n${shorten(redact(diffStat.trim()), 480)}\n` : '';
+  const shared = progress?.cursor ? `Progres bersama terbaru (utamakan dibanding catatan chat lama; baca read_progress untuk rincian):\n${shorten(redact(ZT.progressText(progress)), Math.max(0, 6200 - prefix.length - handsOff.length - cleanStat.length - footer.length - 500))}\n` : '';
+  const noteBudget = Math.min(4000, Math.max(0, 6200 - prefix.length - handsOff.length - cleanStat.length - shared.length - footer.length - 700));
   const cleanNotes = redact(notes);
-  const head = prefix + shared + handsOff + (cleanNotes && noteBudget ? `Catatan user:\n${shorten(cleanNotes, noteBudget)}\n` : '') + footer;
+  const head = prefix + shared + handsOff + cleanStat + (cleanNotes && noteBudget ? `Catatan user:\n${shorten(cleanNotes, noteBudget)}\n` : '') + footer;
   const context = [recent && `Aksi terakhir:\n${recent}`, conversation && `Konteks:\n${conversation}`].filter(Boolean).join('\n\n');
   return `${head}${shorten(context, Math.max(0, 6200 - head.length - 12))}`;
 };

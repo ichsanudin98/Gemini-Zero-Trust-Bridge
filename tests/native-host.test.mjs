@@ -8,6 +8,7 @@ import {
   encodeNativeMessage,
   createNativeReader,
   installNativeManifest,
+  uninstallNativeManifest,
   launchWorkspaceServer,
   stopWorkspaceServer,
 } from '../server/native-host.mjs';
@@ -34,17 +35,25 @@ test('native messaging framing round-trips UTF-8 JSON and installs manifest safe
     assert.deepEqual(manifest.allowed_origins, [`chrome-extension://${extId}/`]);
     assert.equal(manifest.name, NATIVE_HOST_NAME);
     for (const file of written) assert.equal(fs.existsSync(file), true);
+    const unLinux = uninstallNativeManifest({ configHome: temp, platform: 'linux' });
+    assert.equal(unLinux.removed.length, written.length);
+    for (const file of written) assert.equal(fs.existsSync(file), false);
 
     const macHome = path.join(temp, 'mac');
-    const macRes = installNativeManifest({ extensionIds: [extId], configHome: path.join(macHome, 'Library', 'Application Support'), platform: 'darwin' });
+    const macConfig = path.join(macHome, 'Library', 'Application Support');
+    const macRes = installNativeManifest({ extensionIds: [extId], configHome: macConfig, platform: 'darwin' });
     assert(macRes.written.some(file => file.includes('Google/Chrome/NativeMessagingHosts')));
     for (const file of macRes.written) assert.equal(fs.existsSync(file), true);
+    const unMac = uninstallNativeManifest({ configHome: macConfig, platform: 'darwin' });
+    assert.equal(unMac.removed.length, macRes.written.length);
 
     const winDir = path.join(temp, 'win');
     const winRes = installNativeManifest({ extensionIds: [extId], configHome: winDir, platform: 'win32', writeRegistry: false });
     assert(winRes.manifest.path.endsWith('native-host-launcher.cmd'));
     assert.equal(fs.existsSync(winRes.manifest.path), true);
     assert.equal(fs.existsSync(path.join(winDir, 'ZeroTrustBridge', `${NATIVE_HOST_NAME}.json`)), true);
+    const unWin = uninstallNativeManifest({ configHome: winDir, platform: 'win32', writeRegistry: false });
+    assert.equal(unWin.removed.length, 2);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

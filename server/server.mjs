@@ -234,7 +234,8 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
       }
       if (req.url === '/handoff-context') {
         validateCall({ ...body, tool: 'read_progress', args: {} });
-        return send(res, 200, { ok: true, dirtyFiles: await cli.dirtyFiles() });
+        const [dirtyFiles, rawStat] = await Promise.all([cli.dirtyFiles(), cli.diffStat()]);
+        return send(res, 200, { ok: true, dirtyFiles, diffStat: rawStat ? ZT.redactText(rawStat) : '' });
       }
       if (req.url === '/bootstrap') {
         const [branch, dirtyFiles] = await Promise.all([cli.branchName(), cli.dirtyFiles()]);
@@ -259,8 +260,8 @@ export function createBridge({ workspacePath, extensionIds, port = 43110, docker
           || (body.allowGitWrite !== undefined && typeof body.allowGitWrite !== 'boolean')) {
           return send(res, 400, { ok: false, error: 'Konfigurasi tidak valid.' });
         }
-        if (body.toolchains !== undefined && (!Array.isArray(body.toolchains) || body.toolchains.length > 4
-          || body.toolchains.some(name => typeof name !== 'string' || !Object.hasOwn(TOOLCHAINS, name)) || body.profile !== undefined)) return send(res, 400, { ok: false, error: 'Toolchain tidak valid. Pilih Node.js, Python, Go, atau Gradle.' });
+        if (body.toolchains !== undefined && (!Array.isArray(body.toolchains) || body.toolchains.length > Object.keys(TOOLCHAINS).length
+          || body.toolchains.some(name => typeof name !== 'string' || !Object.hasOwn(TOOLCHAINS, name)) || body.profile !== undefined)) return send(res, 400, { ok: false, error: 'Toolchain tidak valid. Pilih Node.js, Python, Go, Gradle, atau Rust.' });
         let nextToolchains = toolchains, nextProfile = profile;
         if (body.toolchains !== undefined) {
           nextToolchains = [...new Set(body.toolchains)];

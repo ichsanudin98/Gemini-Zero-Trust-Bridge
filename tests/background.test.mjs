@@ -323,11 +323,17 @@ test('background streams command tail, refuses auto delete_file, and supports na
 
   const localStop = persistentHarness({}, async (host, payload) => {
     assert.equal(host, 'com.zerotrustbridge.host');
-    return payload.action === 'launch'
-      ? { ok: true, port: 43112, token: 'd'.repeat(64), workspace: 'demo' }
-      : { ok: true, stopped: true, pid: 99999 };
+    if (payload.action === 'ping') return { ok: true, name: host, version: '2.8.0', platform: 'linux' };
+    if (payload.action === 'launch') {
+      assert.equal(payload.dockerImage, 'node:22-alpine');
+      return { ok: true, port: 43112, token: 'd'.repeat(64), workspace: 'demo' };
+    }
+    return { ok: true, stopped: true, pid: 99999 };
   });
-  await localStop.send({ type: 'LAUNCH_NATIVE', workspacePath: '/tmp/demo', bindTabId: 1 });
+  const ping = await localStop.send({ type: 'PING_NATIVE' });
+  assert.equal(ping.ok, true);
+  assert.equal(ping.version, '2.8.0');
+  await localStop.send({ type: 'LAUNCH_NATIVE', workspacePath: '/tmp/demo', dockerImage: 'node:22-alpine', bindTabId: 1 });
   const stopped = await localStop.send({ type: 'STOP_NATIVE', port: 43112 });
   assert.equal(stopped.ok, true);
   assert.equal(stopped.stopped, true);

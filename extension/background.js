@@ -103,7 +103,7 @@ async function handle(msg, sender) {
   const popup = sender.id === chrome.runtime.id && !sender.tab && sender.url === chrome.runtime.getURL('popup.html');
   const content = sender.id === chrome.runtime.id && sender.frameId === 0 && sender.tab?.id && ZT.providerInfo.some(p => p.origin === sender.origin);
   if (!popup && !content) throw new Error('Pengirim tidak diizinkan.');
-  const popupTypes = new Set(['GET_POPUP_STATE', 'CONNECT_SESSION', 'LAUNCH_NATIVE', 'STOP_NATIVE', 'BIND_TAB', 'WIPE_SESSION', 'UPDATE_CONFIG', 'UPDATE_AUTO_POLICY']);
+  const popupTypes = new Set(['GET_POPUP_STATE', 'CONNECT_SESSION', 'PING_NATIVE', 'LAUNCH_NATIVE', 'STOP_NATIVE', 'BIND_TAB', 'WIPE_SESSION', 'UPDATE_CONFIG', 'UPDATE_AUTO_POLICY']);
   if (popupTypes.has(msg.type) && !popup) throw new Error('Pengaturan hanya dari popup ekstensi.');
   if (!popupTypes.has(msg.type) && !content) throw new Error('Pesan hanya dari tab provider.');
 
@@ -125,7 +125,24 @@ async function handle(msg, sender) {
     if (binding) try { loopStatus = await chrome.tabs.sendMessage(Number(msg.activeTabId), { type: 'GET_LOOP_STATUS' }); } catch { /* tab needs reload */ }
     return { ok: true, loopStatus, sessions, boundPort: binding?.port || null, autoPolicy: binding?.policy || ZT.defaultPolicy(), bindingId: binding?.id || null };
   }
+  const nativeError = err => {
+    const text = String(err?.message || err || '');
+    if (/not found|forbidden|native messaging/i.test(text)) {
+      return `Native host belum terpasang. Jalankan di terminal repo: node server/native-host.mjs --install --ext-id ${chrome.runtime.id}`;
+    }
+    return text || 'Gagal menghubungi launcher lokal.';
+  };
   if (msg.type === 'CONNECT_SESSION') return connectSession(msg.port, msg.token, msg.bindTabId);
+  if (msg.type === 'PING_NATIVE') {
+    if (typeof chrome.runtime?.sendNativeMessage !== 'function') throw new Error('Native messaging belum tersedia di browser ini.');
+    try {
+      const res = await chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: 'ping', extensionId: chrome.runtime.id });
+      if (!res?.ok) throw new Error(res?.error || 'Native host tidak merespons.');
+      return res;
+    } catch (err) {
+      throw new Error(nativeError(err));
+    }
+  }
   if (msg.type === 'LAUNCH_NATIVE') {
     if (typeof msg.workspacePath !== 'string' || !msg.workspacePath.trim()) throw new Error('Path workspace wajib diisi.');
     if (typeof chrome.runtime?.sendNativeMessage !== 'function') throw new Error('Native messaging belum tersedia di browser ini.');
@@ -135,14 +152,11 @@ async function handle(msg, sender) {
         action: 'launch',
         workspacePath: msg.workspacePath.trim(),
         ...(msg.port ? { port: Number(msg.port) } : {}),
+        ...(typeof msg.dockerImage === 'string' && msg.dockerImage.trim() ? { dockerImage: msg.dockerImage.trim() } : {}),
         extensionId: chrome.runtime.id,
       });
     } catch (err) {
-      const text = String(err?.message || err || '');
-      if (/not found|forbidden|native messaging/i.test(text)) {
-        throw new Error(`Native host belum terpasang. Jalankan di terminal repo: node server/native-host.mjs --install --ext-id ${chrome.runtime.id}`);
-      }
-      throw new Error(text || 'Gagal menjalankan launcher lokal.');
+      throw new Error(nativeError(err));
     }
     if (!launched?.ok) throw new Error(launched?.error || 'Launcher lokal gagal menyalakan server.');
     return connectSession(launched.port, launched.token, msg.bindTabId);

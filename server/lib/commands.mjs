@@ -5,11 +5,21 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const PROFILES = {
-  strict: ['git', 'ls'], web: ['git', 'ls', 'npm', 'npx', 'node'],
-  mobile: ['git', 'ls', './gradlew'], go: ['git', 'ls', 'go'], python: ['git', 'ls', 'pytest', 'python3'],
+  strict: ['git', 'ls'],
+  web: ['git', 'ls', 'npm', 'npx', 'node', 'pnpm', 'yarn', 'bun'],
+  mobile: ['git', 'ls', './gradlew'],
+  go: ['git', 'ls', 'go'],
+  python: ['git', 'ls', 'pytest', 'python3', 'uv', 'ruff'],
+  rust: ['git', 'ls', 'cargo'],
 };
-export const TOOLCHAINS = { node: ['npm', 'npx', 'node'], python: ['pytest', 'python3'], go: ['go'], gradle: ['./gradlew'] };
-export const PROFILE_CHAINS = { strict: [], web: ['node'], mobile: ['gradle'], go: ['go'], python: ['python'] };
+export const TOOLCHAINS = {
+  node: ['npm', 'npx', 'node', 'pnpm', 'yarn', 'bun'],
+  python: ['pytest', 'python3', 'uv', 'ruff'],
+  go: ['go'],
+  gradle: ['./gradlew'],
+  rust: ['cargo'],
+};
+export const PROFILE_CHAINS = { strict: [], web: ['node'], mobile: ['gradle'], go: ['go'], python: ['python'], rust: ['rust'] };
 export const allowedCommands = (policy) => policy.toolchains === undefined ? PROFILES[policy.profile] || []
   : [...new Set(['git', 'ls', ...policy.toolchains.flatMap(name => TOOLCHAINS[name] || [])])];
 const gitPrefix = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat'];
@@ -49,7 +59,10 @@ export function resolveToolchainPath(basePath = process.env.PATH || '', home = p
     candidates.push(
       path.join(home, '.fnm', 'aliases', 'default', 'bin'),
       path.join(home, '.volta', 'bin'),
+      path.join(home, '.bun', 'bin'),
+      path.join(home, '.local', 'share', 'pnpm'),
       path.join(home, '.pyenv', 'shims'),
+      path.join(home, '.cargo', 'bin'),
       path.join(home, '.local', 'bin'),
       path.join(home, 'go', 'bin'),
     );
@@ -73,7 +86,7 @@ export function processEnv() {
   return Object.fromEntries([...entries, ['GIT_TERMINAL_PROMPT', '0'], ['GIT_CONFIG_NOSYSTEM', '1'], ['GIT_CONFIG_GLOBAL', '/dev/null']]);
 }
 
-export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChild, onChunk } = {}) {
+export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), trim = true, onChild, onChunk } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { cwd, shell: false, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     onChild?.(child);
@@ -100,7 +113,10 @@ export function run(bin, args, { cwd, timeout = 30000, env = processEnv(), onChi
     child.once('close', (code, signal) => {
       clearTimeout(timer);
       if (failure) reject(failure);
-      else resolve({ code, signal, output: Buffer.concat(output).toString('utf8').trim() });
+      else {
+        const text = Buffer.concat(output).toString('utf8');
+        resolve({ code, signal, output: trim ? text.trim() : text });
+      }
     });
   });
 }
@@ -224,6 +240,12 @@ export function commands(ws, dockerImage, { timeout = 30000, getTimeout } = {}) 
         ws.resolve(args[0]);
         if (args.some(x => /^(-e|-p|-r|--eval|--print|--require|--import|--loader|--experimental-loader)(=|$)/.test(x))) throw new Error('Inline eval/loader Node ditolak.');
       }
+      if (command === 'bun' && args.some(x => /^(-e|-p|--eval|--print)(=|$)/.test(x))) {
+        throw new Error('Inline eval Bun ditolak.');
+      }
+      if (command === 'uv' && args.some(x => /^(--with|--from|--index-url|--extra-index-url)(=|$)/.test(x))) {
+        throw new Error('Paket eksternal pada uv memerlukan persetujuan/instalasi manual.');
+      }
       if (command === 'python3') {
         if (!args.length || args[0].startsWith('-')) throw new Error('python3 harus menjalankan file proyek eksplisit. Gunakan pytest untuk test.');
         ws.resolve(args[0]);
@@ -251,7 +273,7 @@ export function commands(ws, dockerImage, { timeout = 30000, getTimeout } = {}) 
   async function dirtyFiles() {
     try {
       await checkRepo();
-      const raw = await launch('git', [...gitPrefix, 'status', '--porcelain=v1', '-z', '-uall']);
+      const raw = await launch('git', [...gitPrefix, 'status', '--porcelain=v1', '-z', '-uall'], { trim: false });
       if (raw.code !== 0 || !raw.output) return [];
       const tokens = raw.output.split('\0'), files = [];
       for (let i = 0; i < tokens.length && files.length < 40; i++) {
@@ -263,6 +285,16 @@ export function commands(ws, dockerImage, { timeout = 30000, getTimeout } = {}) 
       }
       return [...new Set(files)];
     } catch { return []; }
+  }
+  async function diffStat() {
+    try {
+      await checkRepo();
+      const files = await safeTracked();
+      if (!files.length) return '';
+      const raw = await launch('git', [...gitPrefix, 'diff', '--no-ext-diff', '--no-textconv', '--stat=100,80', '--', ...files]);
+      if (raw.code !== 0 || !raw.output) return '';
+      return raw.output.trim().slice(0, 900);
+    } catch { return ''; }
   }
   async function branchName() {
     try {
@@ -287,5 +319,5 @@ export function commands(ws, dockerImage, { timeout = 30000, getTimeout } = {}) 
     }
     await Promise.all([...containers].map(name => run('docker', ['rm', '-f', name], { cwd: ws.root, timeout: 1500 }).catch(() => {})));
   }
-  return { execute, preflight, shutdown, dirtyFiles, branchName };
+  return { execute, preflight, shutdown, dirtyFiles, diffStat, branchName };
 }

@@ -1,8 +1,8 @@
 const $ = id => document.getElementById(id);
 const chainInputs = [...document.querySelectorAll('[data-toolchain]')];
 const autoKeys = ['autoRead', 'autoEdit', 'autoTasks', 'autoInsert', 'autoSend'];
-const chainNames = { node: 'Node.js', python: 'Python', go: 'Go', gradle: 'Gradle' };
-const legacyChains = { strict: [], web: ['node'], mobile: ['gradle'], go: ['go'], python: ['python'] };
+const chainNames = { node: 'Node.js', python: 'Python', go: 'Go', gradle: 'Gradle', rust: 'Rust' };
+const legacyChains = { strict: [], web: ['node'], mobile: ['gradle'], go: ['go'], python: ['python'], rust: ['rust'] };
 let activeProviderName = '', activeTabId, isProviderTab = false, currentState = { sessions: {}, autoPolicy: ZT.defaultPolicy() }, saving = false, initialized = false;
 let terminalChoices = [], noticeTimer, appearance = {};
 const appearanceIds = ['customPolicy', 'accessSection', 'advanced'];
@@ -154,13 +154,36 @@ $('connectionCode').addEventListener('input', () => {
   const parsed = ZT.parseConnection($('connectionCode').value);
   $('connectionHint').textContent = parsed ? `Port ${parsed.port} terdeteksi. Klik Hubungkan untuk melanjutkan.` : 'Port dan token dibaca otomatis. Token hanya disimpan selama sesi browser.';
 });
+function renderRecentWorkspaces() {
+  const list = $('recentWorkspaces');
+  if (!list) return;
+  list.replaceChildren();
+  const recents = Array.isArray(appearance.recentWorkspaces) ? appearance.recentWorkspaces : [];
+  for (const dir of recents) {
+    const opt = document.createElement('option');
+    opt.value = dir;
+    list.append(opt);
+  }
+}
+$('checkNative').addEventListener('click', async () => {
+  $('nativeStatus').hidden = false;
+  $('nativeStatus').textContent = 'Memeriksa launcher lokal…';
+  const res = await send({ type: 'PING_NATIVE' });
+  $('nativeStatus').textContent = res.ok
+    ? `Launcher siap (${res.platform || 'lokal'} · v${res.version || '2.8.0'}).`
+    : (res.error || 'Launcher belum aktif.');
+});
 $('nativeLaunch').addEventListener('click', async () => {
   const workspacePath = $('nativeWorkspace').value.trim();
   if (!workspacePath) { feedback('Masukkan path folder workspace lokal terlebih dahulu.'); $('nativeWorkspace').focus(); return; }
   appearance.lastWorkspace = workspacePath;
+  const prev = Array.isArray(appearance.recentWorkspaces) ? appearance.recentWorkspaces : [];
+  appearance.recentWorkspaces = [workspacePath, ...prev.filter(p => p !== workspacePath)].slice(0, 5);
+  renderRecentWorkspaces();
   chrome.storage.local.set({ ztPopupAppearance: appearance }).catch(() => {});
   const port = Number($('port').value);
-  if (await mutate({ type: 'LAUNCH_NATIVE', workspacePath, port: Number.isInteger(port) && port >= 1024 ? port : undefined, bindTabId: isProviderTab ? activeTabId : null })) {
+  const dockerImage = $('nativeDocker').value.trim();
+  if (await mutate({ type: 'LAUNCH_NATIVE', workspacePath, ...(dockerImage ? { dockerImage } : {}), port: Number.isInteger(port) && port >= 1024 ? port : undefined, bindTabId: isProviderTab ? activeTabId : null })) {
     $('connectPanel').open = false;
     await refresh({ suggestPort: true });
     if (isProviderTab) focusMode();
@@ -200,6 +223,7 @@ $('attentionChime').addEventListener('change', () => {
 (async () => {
   try { appearance = (await chrome.storage.local.get('ztPopupAppearance')).ztPopupAppearance || {}; } catch { /* Appearance never blocks connection. */ }
   $('attentionChime').checked = Boolean(appearance.chime);
+  renderRecentWorkspaces();
   if (typeof appearance.lastWorkspace === 'string' && !$('nativeWorkspace').value) $('nativeWorkspace').value = appearance.lastWorkspace;
   await refresh({ suggestPort: true });
 })().catch(error => feedback(error.message));

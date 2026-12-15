@@ -49,7 +49,7 @@ export function workspaceConfig(workspaceId, { directory = path.join(os.homedir(
       try { clear(); } catch { /* ignore */ }
       return null;
     }
-    if (typeof parsed.allowGitWrite !== 'boolean' || !Array.isArray(parsed.toolchains) || parsed.toolchains.length > 4) return null;
+    if (typeof parsed.allowGitWrite !== 'boolean' || !Array.isArray(parsed.toolchains) || parsed.toolchains.length > Object.keys(TOOLCHAINS).length) return null;
     if (parsed.toolchains.some(name => typeof name !== 'string' || !Object.hasOwn(TOOLCHAINS, name))) return null;
     const validTimeout = parsed.commandTimeout === undefined || (Number.isInteger(parsed.commandTimeout) && parsed.commandTimeout >= 100 && parsed.commandTimeout <= 300000);
     if (!validTimeout) return null;
