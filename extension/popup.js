@@ -170,7 +170,7 @@ $('checkNative').addEventListener('click', async () => {
   $('nativeStatus').textContent = 'Memeriksa launcher lokal…';
   const res = await send({ type: 'PING_NATIVE' });
   $('nativeStatus').textContent = res.ok
-    ? `Launcher siap (${res.platform || 'lokal'} · v${res.version || '2.8.0'}).`
+    ? `Launcher siap (${res.platform || 'lokal'} · v${res.version || '2.8.1'}).`
     : (res.error || 'Launcher belum aktif.');
 });
 $('nativeLaunch').addEventListener('click', async () => {

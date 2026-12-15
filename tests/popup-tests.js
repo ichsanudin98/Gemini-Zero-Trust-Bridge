@@ -139,7 +139,7 @@
   await check('native check button pings launcher and nativeLaunch saves recent workspaces and forwards dockerImage', async () => {
     const e = await frame('empty');
     e.$('checkNative').click(); await wait();
-    assert(!e.$('nativeStatus').hidden && e.$('nativeStatus').textContent.includes('2.8.0'), 'native ping status missing');
+    assert(!e.$('nativeStatus').hidden && e.$('nativeStatus').textContent.includes('2.8.1'), 'native ping status missing');
     e.$('nativeWorkspace').value = '/tmp/proj-rust';
     e.$('nativeDocker').value = 'rust:1.80-slim';
     e.$('nativeLaunch').click(); await wait();
