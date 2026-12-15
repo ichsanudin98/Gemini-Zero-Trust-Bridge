@@ -77,7 +77,7 @@ function render() {
   options($('forgetSession'), sessions); $('forgetSession').disabled = saving || !sessions.length;
   for (const id of ['stopServer', 'forget', 'wipeAll']) $(id).disabled = saving || !sessions.length;
   $('connect').disabled = saving;
-  $('connectLabel').textContent = sessions.length ? '+ Hubungkan workspace lain' : 'Hubungkan workspace';
+  $('connectLabel').textContent = sessions.length ? '+ Hubungkan workspace lain' : 'Sambungkan dengan kode';
   if (!sessions.length) $('connectPanel').open = true;
   if (!initialized) { $('connectPanel').open = !sessions.length; $('workspacePicker').open = !connected && sessions.length > 0; for (const id of appearanceIds) $(id).open = typeof appearance[id] === 'boolean' ? appearance[id] : id === 'customPolicy' && mode === 'custom'; initialized = true; }
 }
@@ -168,10 +168,21 @@ function renderRecentWorkspaces() {
 $('checkNative').addEventListener('click', async () => {
   $('nativeStatus').hidden = false;
   $('nativeStatus').textContent = 'Memeriksa launcher lokal…';
+  $('copyNativeInstall').hidden = true;
   const res = await send({ type: 'PING_NATIVE' });
   $('nativeStatus').textContent = res.ok
     ? `Launcher siap (${res.platform || 'lokal'} · v${res.version || '2.8.1'}).`
     : (res.error || 'Launcher belum aktif.');
+  if (!res.ok) $('copyNativeInstall').hidden = false;
+});
+$('copyNativeInstall').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  try {
+    await navigator.clipboard.writeText(`node server/native-host.mjs --install --ext-id ${chrome.runtime.id}`);
+    button.textContent = 'Perintah tersalin ✓';
+  } catch {
+    feedback('Perintah belum tersalin. Coba kembali.');
+  }
 });
 $('nativeLaunch').addEventListener('click', async () => {
   const workspacePath = $('nativeWorkspace').value.trim();

@@ -64,36 +64,40 @@
   </details>
 
   <details id="connectPanel">
-    <summary id="connectLabel">Hubungkan workspace</summary>
+    <summary id="connectLabel">Sambungkan dengan kode</summary>
     <form id="connectForm" novalidate>
-      <div id="onboardingSteps" class="onboarding-box">
-        <p class="hint"><strong>Setup pertama kali?</strong> Salin ID ekstensi untuk memulai server lokal, lalu tempel kode koneksi di bawah.</p>
-        <button id="copyIdInline" type="button" class="subtle">Salin ID ekstensi</button>
-      </div>
-      <div id="nativeBox">
-        <label for="nativeWorkspace">Buka otomatis dari folder (opsional)</label>
-        <div class="row">
-          <input id="nativeWorkspace" type="text" list="recentWorkspaces" autocomplete="off" spellcheck="false" class="grow" placeholder="/path/ke/workspace">
-          <datalist id="recentWorkspaces"></datalist>
-          <button id="nativeLaunch" type="button" class="subtle">Buka</button>
-        </div>
-        <div class="row">
-          <input id="nativeDocker" type="text" autocomplete="off" spellcheck="false" class="grow" placeholder="Docker image opsional (kosong = host)">
-          <button id="checkNative" type="button" class="text-button">Cek launcher</button>
-        </div>
-        <p id="nativeStatus" class="hint" hidden></p>
-        <p class="hint">Atau tempel kode koneksi dari terminal:</p>
-      </div>
       <label for="connectionCode">Kode koneksi</label>
       <input id="connectionCode" type="password" autocomplete="off" spellcheck="false" placeholder="Tempel ztbridge:v1:... dari terminal">
-      <p id="connectionHint" class="hint">Port dan token dibaca otomatis. Token hanya disimpan selama sesi browser.</p>
+      <p id="connectionHint" class="hint">Port dan token dibaca otomatis. Hanya disimpan selama sesi browser.</p>
+      <button id="connect" class="primary" type="submit">Hubungkan</button>
       <details id="manualConnection"><summary>Masukkan port dan token terpisah</summary>
       <div class="row">
         <div class="port"><label for="port">Port</label><input id="port" type="number" min="1024" max="65535" value="43110"></div>
         <div class="grow"><label for="token">Token sesi</label><input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="Tempel token dari terminal"></div>
       </div>
       </details>
-      <button id="connect" class="primary" type="submit">Hubungkan</button>
+      <div id="onboardingSteps" class="onboarding-box">
+        <p class="hint"><strong>Setup pertama kali?</strong> Salin ID ekstensi, jalankan <code>./zt-bridge.sh</code> di terminal, lalu tempel kode di atas.</p>
+        <button id="copyIdInline" type="button" class="subtle">Salin ID ekstensi</button>
+      </div>
+      <details id="nativeLauncher" class="native-details">
+        <summary>Buka otomatis dari folder <span class="muted">(Native Host)</span></summary>
+        <div id="nativeBox">
+          <label for="nativeWorkspace">Folder workspace lokal</label>
+          <div class="row">
+            <input id="nativeWorkspace" type="text" list="recentWorkspaces" autocomplete="off" spellcheck="false" class="grow" placeholder="/path/ke/workspace">
+            <datalist id="recentWorkspaces"></datalist>
+            <button id="nativeLaunch" type="button" class="subtle">Buka</button>
+          </div>
+          <label for="nativeDocker">Docker image <span class="muted">(opsional)</span></label>
+          <input id="nativeDocker" type="text" autocomplete="off" spellcheck="false" placeholder="Kosongkan untuk host lokal (mis. node:22-alpine)">
+          <div class="row native-actions">
+            <button id="checkNative" type="button" class="text-button">Cek status launcher</button>
+            <button id="copyNativeInstall" type="button" class="text-button" hidden>Salin perintah install</button>
+          </div>
+          <p id="nativeStatus" class="hint break" hidden></p>
+        </div>
+      </details>
     </form>
   </details>
 
