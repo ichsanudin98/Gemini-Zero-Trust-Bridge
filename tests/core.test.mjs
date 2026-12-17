@@ -295,4 +295,13 @@ test('expanded toolchain policies classify pnpm/yarn/bun/uv/ruff/cargo tasks vs 
   assert(h.length <= 6200);
 });
 
+test('extractBareCalls extracts valid v1 bridge JSON outside code blocks and ignores invalid prose', () => {
+  const z = core();
+  const prose = 'Saya cek dulu ya:\n{"__agent_bridge__":"v1","id":"verify-assets-4","tool":"list_files","args":{"depth":2}}\nSelesai. Juga {"__agent_bridge__":"v1","id":"broken"';
+  const calls = z.extractBareCalls(prose);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(structuredClone(z.parseCall(calls[0])), { id: 'verify-assets-4', tool: 'list_files', args: { depth: 2 } });
+  assert.equal(z.extractBareCalls('Teks biasa menyebut "__agent_bridge__" tanpa JSON.').length, 0);
+});
+
 

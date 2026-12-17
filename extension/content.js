@@ -7,7 +7,7 @@
   let state = { bound: false, autoPolicy: ZT.defaultPolicy() }, logs = [], notes = '', path = location.pathname;
   let switching = true, syncSequence = 0, busyItem = null, armed = false, baseline = new WeakMap(), oldUsers = new Map(), scanTimer, pollTimer;
   let observations = new WeakMap(), conflicts = new Set(), scanning = false, initialized = false, suppressed = new WeakSet(), logEpoch = 0, saveSequence = 0;
-  let recoveryTimer, deliveryWait = null, formatAttempts = 0;
+  let recoveryTimer, deliveryWait = null, formatAttempts = 0, postSendUntil = 0, delivering = false;
   let checkedProgressCursor = null, dismissedProgress = null, progressCursor = null, checkingProgress = null, lastProgressCheck = 0, reported = new WeakMap();
   let syncing = false, syncAgain = false, observedPolicyRevision;
   let newChatActive = false, newChatUsers = [], pendingPromotion = false;
@@ -15,6 +15,27 @@
   const identity = (s) => JSON.stringify([s.bindingId, s.workspaceId, s.serverId, s.provider, s.conversationId, s.path]);
   const valid = (item) => !switching && state.bound && path === location.pathname && queue.current(item) && identity(item.context) === identity(state);
   let lastAttentionLevel = '', attentionTitleMarked = false, lastScanMs = 0, chimeEnabled = false, sharedAudioCtx = null, streamPollAt = 0, streamPolling = false;
+  let keepalivePort = null, lastPollTickAt = Date.now(), throttleWarned = false;
+  function syncKeepalive() {
+    const p = state.autoPolicy || ZT.defaultPolicy();
+    const need = Boolean(state.bound && !auto.paused && (p.autoRead || p.autoEdit || p.autoTasks || p.autoSend));
+    if (need && !keepalivePort && typeof chrome?.runtime?.connect === 'function') {
+      try {
+        keepalivePort = chrome.runtime.connect({ name: 'zt-keepalive' });
+        keepalivePort.onMessage.addListener(msg => {
+          if (msg?.type === 'BRIDGE_WAKE' && !switching && state.bound) {
+            reconcileSent();
+            scan();
+            if (!auto.paused) processAuto();
+          }
+        });
+        keepalivePort.onDisconnect.addListener(() => { keepalivePort = null; });
+      } catch { keepalivePort = null; }
+    } else if (!need && keepalivePort) {
+      try { keepalivePort.disconnect(); } catch { /* Already disconnected. */ }
+      keepalivePort = null;
+    }
+  }
   chrome.storage?.local?.get?.('ztPopupAppearance').then(data => { chimeEnabled = Boolean(data?.ztPopupAppearance?.chime); }).catch(() => {});
   chrome.storage?.onChanged?.addListener?.((changes, area) => {
     if (area === 'local' && changes.ztPopupAppearance) chimeEnabled = Boolean(changes.ztPopupAppearance.newValue?.chime);
@@ -56,7 +77,62 @@
       document.title = document.title.slice(4); attentionTitleMarked = false;
     } else if (!document.hidden) attentionTitleMarked = false;
   }
-  const render = () => { updateAttention(); widget.render({ adapter, state, queue, logs, auto, diagnostics: () => ({ ...adapter.diagnostics(), scanMs: lastScanMs }), notes }); };
+  const render = () => { updateAttention(); syncKeepalive(); widget.render({ adapter, state, queue, logs, auto, diagnostics: () => ({ ...adapter.diagnostics(), scanMs: lastScanMs }), notes }); };
+  let rotationClaimed = false;
+  async function handleIncomingRotation() {
+    if (rotationClaimed || !state.bound || switching) return;
+    rotationClaimed = true;
+    const expected = identity(state);
+    const res = await ZT.message({ type: 'CLAIM_ROTATION', context: context() }, 4000);
+    if (!res?.ok || !res.rotation || identity(state) !== expected || switching) return;
+    const { sourceTabId, handoffText, autoSend } = res.rotation;
+    notice('Menyiapkan konteks rotasi di tab baru…');
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline && (!adapter.editor() || adapter.isGenerating())) {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      if (identity(state) !== expected || switching) return;
+    }
+    if (!adapter.editor()) {
+      notice('Rotasi gagal: editor tab baru belum siap. Tab lama tetap dipertahankan.');
+      return;
+    }
+    const inserted = await adapter.insert(handoffText, { requireEmpty: true, cancelled: () => identity(state) !== expected || switching });
+    if (!inserted.ok) {
+      notice(`Rotasi gagal menyisipkan konteks (${inserted.error || 'error'}). Tab lama tetap dipertahankan.`);
+      return;
+    }
+    if (autoSend) {
+      arm();
+      const sent = await adapter.send(inserted.draft, () => identity(state) !== expected || switching);
+      if (!sent.ok) {
+        notice('Konteks rotasi masuk ke draft tetapi belum terkirim otomatis. Tab lama tetap dipertahankan.');
+        return;
+      }
+    }
+    await ZT.message({ type: 'COMPLETE_ROTATION', context: context(), sourceTabId }, 4000);
+    notice(autoSend ? 'Rotasi selesai · konteks terkirim & tab lama ditutup.' : 'Rotasi selesai · konteks masuk draft & tab lama ditutup.', { transient: true });
+  }
+  async function buildHandoffText(mode = 'handoff') {
+    const expected = identity(state), prompt = await bridgePrompt();
+    const [progress, ctx] = await Promise.all([
+      state.progress ? ZT.message({ type: 'GET_PROGRESS', context: context() }) : null,
+      state.bound ? ZT.message({ type: 'GET_HANDOFF_CONTEXT', context: context() }, 2500) : null,
+    ]);
+    if (expected !== identity(state) || switching || path !== location.pathname) throw new Error('Workspace berubah. Coba lagi.');
+    if (state.progress && !progress?.ok) throw new Error('Progres terbaru belum dapat dibaca. Coba saat koneksi pulih.');
+    const touched = new Set();
+    for (const l of logs) {
+      if (ZT.editTools.has(l.call?.tool) && l.call.args?.filePath) touched.add(l.call.args.filePath);
+      if (l.call?.tool === 'run_command' && l.call.args?.command === 'git' && ['add', 'rm'].includes(l.call.args.args?.[0])) {
+        for (const arg of l.call.args.args.slice(1)) if (arg && !arg.startsWith('-')) touched.add(arg);
+      }
+    }
+    for (const ev of progress?.events || []) {
+      if (ev.author?.provider === state.provider && ev.author?.conversationId === state.conversationId && ev.target && !ev.target.includes(' ')) touched.add(ev.target);
+    }
+    const handsOffFiles = (ctx?.dirtyFiles || []).filter(file => !touched.has(file));
+    return ZT.handoff({ prompt, progress, mode, handsOffFiles, diffStat: ctx?.diffStat || '', provider: adapter.name, workspace: state.workspace, notes, logs, turns: adapter.turns() });
+  }
   function notice(text, options) { widget.notice(text, options); }
   async function persist({ clearLogs = false, saveNotes = false } = {}) {
     if (!state.bound || switching) return;
@@ -78,10 +154,10 @@
     logs.unshift({ call: { ...item.call, args }, formatted: item.formatted || '', status, isAuto: Boolean(item.isAuto), time: new Date().toLocaleTimeString('id-ID'), error: item.error || '',
       ...(item.result?.undoId ? { undoId: item.result.undoId } : {}), ...(item.undone ? { undone: true } : {}) });
     logs.length = Math.min(logs.length, 40);
-    const estSize = log => (log.formatted?.length || 0) + (log.error?.length || 0) + 1200;
+    const estSize = log => (log.formatted?.length || 0) + (log.error?.length || 0) + (log.argsSize || 1200);
+    logs[0].argsSize = argsJson.length + 400;
     let totalEst = logs.reduce((sum, log) => sum + estSize(log), 0);
-    while (totalEst > 650000 && logs.length > 1) totalEst -= estSize(logs.pop());
-    while (logs.length > 1 && JSON.stringify(logs).length > 700000) logs.pop();
+    while (totalEst > 600000 && logs.length > 1) totalEst -= estSize(logs.pop());
     persist();
   }
   async function sync({ checkHealth = false } = {}) {
@@ -131,13 +207,14 @@
         if (!historyError) notice('');
       }
       switching = false; render(); scan();
+      if (state.bound && !rotationClaimed) handleIncomingRotation().catch(() => {});
     } catch (err) { switching = true; auto.pause(err.message); notice(err.message); }
     finally { syncing = false; if (syncAgain) { syncAgain = false; setTimeout(sync, 0); } }
   }
   function arm() {
     if (!state.bound || switching) return;
     if (state.conversationId?.includes('#')) newChatActive = true;
-    baseline = new WeakMap(adapter.responseNodes().map(node => [node, node.textContent])); oldUsers = new Map(adapter.userNodes().map(node => [node, adapter.userText(node)])); armed = true; auto.steps = 0; formatAttempts = 0;
+    baseline = new WeakMap(adapter.responseNodes().map(node => [node, node.textContent])); oldUsers = new Map(adapter.userNodes().map(node => [node, adapter.userText(node)])); armed = true; auto.steps = 0; formatAttempts = 0; postSendUntil = 0;
     ZT.message({ type: 'RESET_AUTO_STEPS', context: context() });
   }
   function flushStalePending() {
@@ -150,7 +227,7 @@
   }
   function reconcileSent() {
     if (!queue.items.size) return;
-    const receipts = adapter.userNodes().map(node => { const text = adapter.userText(node); return { node, text, receipt: ZT.deliveryReceipt(text) }; }).filter(x => x.receipt || x.text.startsWith('[BRIDGE_ERROR ') || x.text.startsWith('[WORKSPACE_SYNC '));
+    const receipts = adapter.userNodes({ limit: 16 }).map(node => { const text = adapter.userText(node); return { node, text, receipt: ZT.deliveryReceipt(text) }; }).filter(x => x.receipt || x.text.startsWith('[BRIDGE_ERROR ') || x.text.startsWith('[WORKSPACE_SYNC '));
     for (const item of [...queue.items.values()]) {
       if (item.inserting || ['RUNNING', 'PREVIEWING'].includes(item.state)) continue;
       const deliveryText = item.deliveryText || item.formatted;
@@ -178,6 +255,8 @@
       flushStalePending();
       let waitForStable = false;
       const generating = adapter.isGenerating();
+      if (generating) postSendUntil = 0;
+      else adapter.optimizeHistory?.(12);
       const syncPending = [...queue.items.values()].some(item => item.syncProgress);
       for (const entry of syncPending ? [] : adapter.blocks({ activeOnly: true })) {
         const { block, text, response } = entry;
@@ -335,10 +414,13 @@
     return ZT.formatInlineClipped(entry.call, entry.result, raw, limit);
   };
   async function insertBatch(rawItems, automatic = false) {
+    if (delivering) return false;
     const items = rawItems.filter(item => valid(item) && item.formatted && !item.inserting);
     if (!items.length) return false;
+    delivering = true;
     const primary = items[0];
     if (items.length === 1 && primary.syncProgress && primary.formatted.length > 16000) {
+      delivering = false;
       auto.pause('Output terlalu besar. Gunakan Copy atau .txt.', 'delivery'); notice(auto.reason); return false;
     }
     const perLimit = items.length === 1 ? inlineLimit() : Math.max(420, Math.floor(batchLimit() / items.length) - 20);
@@ -399,6 +481,7 @@
       if (!items.every(valid)) return false;
       if (sent) {
         deliveryWait = null; auto.waiting = null; clearTimeout(recoveryTimer);
+        postSendUntil = Date.now() + 1500;
         for (const entry of items) {
           queue.finish(entry);
           acknowledgeProgress(entry.progressCursor || entry.result?.progressCursor, false);
@@ -422,6 +505,7 @@
       return true;
     } catch (err) { auto.pause(err.message, 'delivery'); notice(err.message); return false; }
     finally {
+      delivering = false;
       for (const entry of items) { entry.inserting = false; entry.deliveryPhase = null; }
       reconcileSent(); render();
     }
@@ -430,7 +514,12 @@
   async function processAuto() {
     const policy = state.autoPolicy || ZT.defaultPolicy();
     if (auto.waiting?.nextAt > Date.now()) return;
-    if (switching || !state.bound || scanning || busyItem || auto.busy || auto.paused || adapter.isGenerating()) return;
+    if (switching || !state.bound || scanning || busyItem || delivering || auto.busy || auto.paused || adapter.isGenerating()) return;
+    if (postSendUntil > Date.now()) {
+      clearTimeout(recoveryTimer);
+      recoveryTimer = setTimeout(() => { if (!auto.paused) processAuto(); }, Math.max(150, postSendUntil - Date.now() + 50));
+      return;
+    }
     // Never advance another operation while a dispatched result or execution remains uncertain.
     if ([...queue.items.values()].some(item => item.uncertain || item.sendDispatched)) return;
     // Deliver completed work first, grouping ready results from the same assistant response.
@@ -446,7 +535,7 @@
         if (first.formatError && !first.formatFeedbackCounted) { first.formatFeedbackCounted = true; formatAttempts++; }
         await insertBatch(deliveryGroup, true);
       } finally { auto.busy = false; render(); }
-      if (!auto.paused) setTimeout(processAuto, 300);
+      if (!auto.paused) setTimeout(processAuto, Math.max(300, postSendUntil - Date.now() + 50));
       return;
     }
     flushStalePending();
@@ -456,38 +545,48 @@
     if (!auto.permitted(policy)) { render(); return; }
     auto.busy = true;
     try {
-      if (ZT.editTools.has(item.call.tool) && !(await prepare(item, true))) {
-        if (item.formatted && state.autoPolicy.autoInsert) await insert(item, true);
-        return;
-      }
-      if (!isReadBatchTool(item.call)) {
-        // Edit tools and mutating commands run singly.
-        if (!(await run(item, true))) return;
-        if (state.autoPolicy.autoInsert && !auto.paused) await insert(item, true);
-        return;
-      }
-      // Execute all eligible non-mutating calls from the same assistant response together
-      // so the AI receives one combined [TOOL_RESULT] reply instead of looping per item.
+      // Execute all auto-eligible calls from the same assistant response sequentially
+      // and combine their results into one [TOOL_RESULT] reply so the chat never gets
+      // back-to-back tool responses from a single assistant turn.
       const batch = item.source
-        ? [...queue.items.values()].filter(x => x.source === item.source && x.state === 'PENDING' && isReadBatchTool(x.call) && ZT.autoEligible(x.call, policy, state)).slice(0, 10)
+        ? [...queue.items.values()].filter(x => x.source === item.source && x.state === 'PENDING' && ZT.autoEligible(x.call, policy, state)).slice(0, 10)
         : [item];
       const completed = [];
+      let failedMutating = false;
       for (const entry of batch) {
         if (!valid(entry) || auto.paused || switching || adapter.isGenerating()) break;
         if (completed.length && policy.maxSteps > 0 && auto.steps >= policy.maxSteps) {
           auto.pause('Batas langkah tercapai. Tekan Lanjutkan.', 'limit');
           break;
         }
+        const isMutating = !isReadBatchTool(entry.call);
+        if (ZT.editTools.has(entry.call.tool) && !(await prepare(entry, true))) {
+          if (entry.result && ['READY', 'ERROR'].includes(entry.state)) completed.push(entry);
+          failedMutating = true;
+          break;
+        }
         const ok = await run(entry, true);
         if (entry.result && ['READY', 'ERROR'].includes(entry.state)) completed.push(entry);
-        if (!ok && (auto.paused || switching || [...queue.items.values()].some(q => q.syncProgress || q.uncertain))) break;
+        if (!ok) {
+          if (isMutating) { failedMutating = true; break; }
+          if (auto.paused || switching || [...queue.items.values()].some(q => q.syncProgress || q.uncertain)) break;
+        }
+      }
+      if (failedMutating && item.source) {
+        for (const leftover of batch) {
+          if (leftover.state === 'PENDING' && !leftover.result && valid(leftover)) {
+            leftover.error = 'Dibatalkan karena tool mutasi sebelumnya pada respons yang sama gagal.';
+            queue.finish(leftover);
+            addLog(leftover, 'STALE');
+          }
+        }
       }
       if (completed.length && state.autoPolicy.autoInsert && !auto.paused) {
         await insertBatch(completed, true);
       }
     } finally {
       auto.busy = false; render();
-      if (!auto.paused) setTimeout(processAuto, 300);
+      if (!auto.paused) setTimeout(processAuto, Math.max(300, postSendUntil - Date.now() + 50));
     }
   }
   async function copy(entry) {
@@ -578,27 +677,24 @@
     focusChat: () => { const editor = adapter.editor(); if (editor) { editor.focus(); editor.scrollIntoView({ block: 'nearest', behavior: 'instant' }); } else notice('Editor chat belum ditemukan. Buka draft pada halaman provider.'); },
     prompt: async () => { await navigator.clipboard.writeText(await bridgePrompt()); notice('Prompt disalin. Paste bersama tugasmu.', { transient: true }); },
     handoff: async (mode = 'handoff') => {
-      const expected = identity(state), prompt = await bridgePrompt();
-      const [progress, ctx] = await Promise.all([
-        state.progress ? ZT.message({ type: 'GET_PROGRESS', context: context() }) : null,
-        state.bound ? ZT.message({ type: 'GET_HANDOFF_CONTEXT', context: context() }, 2500) : null,
-      ]);
-      if (expected !== identity(state) || switching || path !== location.pathname) return notice('Workspace berubah. Salin Handoff lagi.');
-      if (state.progress && !progress?.ok) return notice('Progres terbaru belum dapat dibaca. Coba Handoff saat koneksi pulih.');
-      const touched = new Set();
-      for (const l of logs) {
-        if (ZT.editTools.has(l.call?.tool) && l.call.args?.filePath) touched.add(l.call.args.filePath);
-        if (l.call?.tool === 'run_command' && l.call.args?.command === 'git' && ['add', 'rm'].includes(l.call.args.args?.[0])) {
-          for (const arg of l.call.args.args.slice(1)) if (arg && !arg.startsWith('-')) touched.add(arg);
-        }
+      try {
+        const text = await buildHandoffText(mode);
+        const label = (ZT.HANDOFF_MODES?.[mode] || ZT.HANDOFF_MODES?.handoff)?.label || 'Handoff';
+        await navigator.clipboard.writeText(text);
+        notice(`Handoff (${label}) disalin. Paste di tab tujuan dengan workspace yang sama.`, { transient: true });
+      } catch (err) { notice(err.message); }
+    },
+    rotateTab: async (mode = 'handoff') => {
+      if (!state.bound || switching) return;
+      if (busyItem || delivering || adapter.isGenerating()) {
+        return notice('Tunggu operasi atau generasi AI selesai dulu sebelum rotasi tab.');
       }
-      for (const ev of progress?.events || []) {
-        if (ev.author?.provider === state.provider && ev.author?.conversationId === state.conversationId && ev.target && !ev.target.includes(' ')) touched.add(ev.target);
-      }
-      const handsOffFiles = (ctx?.dirtyFiles || []).filter(file => !touched.has(file));
-      const label = (ZT.HANDOFF_MODES?.[mode] || ZT.HANDOFF_MODES?.handoff)?.label || 'Handoff';
-      await navigator.clipboard.writeText(ZT.handoff({ prompt, progress, mode, handsOffFiles, diffStat: ctx?.diffStat || '', provider: adapter.name, workspace: state.workspace, notes, logs, turns: adapter.turns() }));
-      notice(`Handoff (${label}) disalin. Paste di tab tujuan dengan workspace yang sama.`, { transient: true });
+      try {
+        const handoffText = await buildHandoffText(mode);
+        const res = await ZT.message({ type: 'ROTATE_TAB', context: context(), handoffText, autoSend: Boolean(state.autoPolicy?.autoSend) }, 6000);
+        if (!res?.ok) return notice(res?.error || 'Gagal membuka tab rotasi.');
+        notice('Membuka tab baru untuk rotasi… Tab lama akan ditutup otomatis setelah konteks terverifikasi.');
+      } catch (err) { notice(err.message); }
     },
     notes: async value => { notes = value; const res = await persist({ saveNotes: true }); if (res?.ok) notice('Catatan disimpan.', { transient: true }); else if (!state.bound) notice('Bind workspace sebelum menyimpan catatan.'); },
     pause: async () => {
@@ -705,12 +801,15 @@
     if (msg?.type === 'GET_LOOP_STATUS') respond({ paused: auto.paused, waiting: auto.waiting?.reason || '', reason: auto.reason || (auto.paused ? 'Perlu diperiksa di panel chat.' : ''), steps: auto.steps });
   });
   const observer = new MutationObserver(mutations => {
-    let ed;
-    if (mutations.every(m => widget.host === m.target || widget.host.contains(m.target)
-      || ((ed ??= adapter.editor()), ed && (ed === m.target || ed.contains(m.target))))) return;
-    clearTimeout(scanTimer); scanTimer = setTimeout(scan, 250);
+    let ed, checkedEditor = false;
+    if (mutations.every(m => {
+      if (widget.host === m.target || widget.host.contains(m.target)) return true;
+      if (!checkedEditor) { checkedEditor = true; ed = adapter.editor(); }
+      return Boolean(ed && (ed === m.target || ed.contains(m.target)));
+    })) return;
+    clearTimeout(scanTimer); scanTimer = setTimeout(scan, adapter.isGenerating() ? 550 : 250);
   });
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-busy', 'data-is-streaming', 'disabled', 'readonly', 'contenteditable', 'aria-disabled', 'aria-hidden', 'hidden', 'inert', 'class', 'style'] });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['aria-busy', 'data-is-streaming', 'disabled', 'readonly', 'contenteditable', 'aria-disabled', 'aria-hidden', 'hidden', 'inert'] });
   pollTimer = setInterval(() => {
     if (path !== location.pathname) {
       pendingPromotion = Boolean(state.bound && state.conversationId?.includes('#') && (newChatActive || newChatUsers.some(node => node.isConnected)));
@@ -721,8 +820,20 @@
       return;
     }
     if (switching || !state.bound) return;
+    const now = Date.now();
+    const pollGap = now - lastPollTickAt;
+    lastPollTickAt = now;
+    const p = state.autoPolicy || ZT.defaultPolicy();
+    const autoActive = Boolean(!auto.paused && (p.autoRead || p.autoEdit || p.autoTasks || p.autoSend));
+    if (document.visibilityState === 'hidden' && autoActive && pollGap > 8000 && !throttleWarned) {
+      throttleWarned = true;
+      notice('Browser sedang men-throttle tab yang diminimize. Taruh jendela browser di belakang window kerja (jangan diminimize penuh) agar otomatisasi tetap lancar.');
+    } else if (document.visibilityState !== 'hidden') {
+      throttleWarned = false;
+    }
     const hasDispatched = [...queue.items.values()].some(item => item.sendDispatched && !item.inserting);
-    if (document.visibilityState === 'hidden' && !busyItem && !auto.waiting && !hasDispatched) return;
+    if (document.visibilityState === 'hidden' && !busyItem && !auto.waiting && !hasDispatched && !autoActive && !queue.items.size) return;
+    if (document.visibilityState === 'hidden' && autoActive && !scanning && !busyItem && !delivering) scan();
     if (hasDispatched) {
       const pending = queue.items.size; reconcileSent();
       if (queue.items.size !== pending) { auto.waiting = null; render(); processAuto(); }
@@ -765,6 +876,6 @@
   }
   document.addEventListener('visibilitychange', wakeDelivery);
   window.addEventListener('focus', wakeDelivery);
-  window.addEventListener('pagehide', () => { observer.disconnect(); clearInterval(pollTimer); clearTimeout(scanTimer); clearTimeout(recoveryTimer); });
+  window.addEventListener('pagehide', () => { if (keepalivePort) { try { keepalivePort.disconnect(); } catch {} keepalivePort = null; } observer.disconnect(); clearInterval(pollTimer); clearTimeout(scanTimer); clearTimeout(recoveryTimer); });
   sync();
 })();

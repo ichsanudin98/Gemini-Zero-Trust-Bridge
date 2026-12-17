@@ -86,7 +86,7 @@ input { accent-color:var(--accent); }
 @media(prefers-reduced-motion:reduce) { button { transition:none; } }
 </style><section class="panel" aria-label="Zero Trust Bridge">
     <header><div class="row"><div class="brand grow"><img id="brandIcon" alt=""><div class="grow"><div id="title">Zero Trust Bridge</div><div id="workspace" class="muted"></div></div></div><button id="min" aria-label="Minimalkan panel" aria-expanded="true">−</button></div>
-      <div class="tools"><button id="prompt">Prompt</button><button id="handoff">Handoff</button><select id="handoffMode" aria-label="Mode handoff"><option value="handoff">Lanjutkan</option><option value="second_opinion">Second Opinion</option><option value="fix_review">Review &amp; Fix</option></select></div></header>
+      <div class="tools"><button id="prompt">Prompt</button><button id="handoff">Handoff</button><select id="handoffMode" aria-label="Mode handoff"><option value="handoff">Lanjutkan</option><option value="second_opinion">Second Opinion</option><option value="fix_review">Review &amp; Fix</option></select><button id="rotateTab" title="Buka tab baru dengan handoff lalu tutup tab lama untuk membebaskan RAM">Rotasi</button></div></header>
     <div id="expand">
       <div class="section row" id="auto"><span id="autoSummary" class="grow"></span><button id="pause">Jeda</button><button id="off">Off</button></div>
       <div class="section row tabs"><button id="pending" aria-pressed="true">Aktivitas</button><button id="logs" aria-pressed="false">Riwayat</button><span class="grow"></span><button id="clear">Lewati semua</button></div>
@@ -162,7 +162,7 @@ input { accent-color:var(--accent); }
     }
   }
   on('min', () => { minimized = !minimized; applyMinimized(); saveAppearance(); });
-  on('prompt', actions.prompt); on('handoff', () => actions.handoff($('handoffMode').value)); on('pause', actions.pause); on('off', actions.off);
+  on('prompt', actions.prompt); on('handoff', () => actions.handoff($('handoffMode').value)); on('rotateTab', () => actions.rotateTab?.($('handoffMode').value)); on('pause', actions.pause); on('off', actions.off);
   on('diagnostics', () => { diagnosticsOpen = !diagnosticsOpen; $('diagPanel').classList.toggle('hidden', !diagnosticsOpen); actions.refresh(); });
   on('pending', () => { mode = 'pending'; actions.refresh(); }); on('logs', () => { mode = 'logs'; actions.refresh(); });
   on('clear', () => actions.clear(mode)); on('saveNotes', () => actions.notes($('notes').value));
@@ -279,6 +279,15 @@ input { accent-color:var(--accent); }
       body.append(warn);
     }
     if (mode === 'pending') {
+      const turns = adapter.turnCount?.() || 0;
+      if (turns >= 30 && actions.rotateTab && !queue.items.size) {
+        const rotateBar = el('div', undefined, 'batch-bar');
+        rotateBar.append(
+          el('span', `Chat cukup panjang (${turns} turn). Rotasi tab untuk segarkan RAM.`, 'muted'),
+          button('Rotasi Tab', () => actions.rotateTab($('handoffMode').value)),
+        );
+        body.append(rotateBar);
+      }
       if (manualReads.length >= 2 && actions.runReads) {
         const batchBar = el('div', undefined, 'batch-bar');
         batchBar.append(

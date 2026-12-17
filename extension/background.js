@@ -5,7 +5,7 @@ const STORE = 'bridgeV2';
 const HISTORY_STORE = 'bridgeHistoryV1';
 const NATIVE_HOST = 'com.zerotrustbridge.host';
 let storeTail = Promise.resolve();
-const emptyStore = () => ({ sessions: {}, bindings: {}, histories: {}, budgets: {} });
+const emptyStore = () => ({ sessions: {}, bindings: {}, histories: {}, budgets: {}, rotations: {} });
 async function getStore() { return (await chrome.storage.session.get(STORE))[STORE] || emptyStore(); }
 async function getLocalHistories() {
   if (!chrome.storage?.local) return {};
@@ -96,6 +96,7 @@ async function connectSession(rawPort, rawToken, bindTabId) {
 }
 chrome.tabs.onRemoved.addListener(tabId => updateStore(store => {
   const old = store.bindings[tabId]; delete store.bindings[tabId];
+  if (store.rotations) delete store.rotations[tabId];
   if (old) for (const key of Object.keys(store.budgets)) if (key.startsWith(`${old.id}:`)) delete store.budgets[key];
 }).catch(() => {}));
 
@@ -302,6 +303,52 @@ async function handle(msg, sender) {
       return res.ok ? res : { ok: true, dirtyFiles: [] };
     } catch { return { ok: true, dirtyFiles: [] }; }
   }
+  if (msg.type === 'CLAIM_ROTATION') {
+    const tabId = String(sender.tab.id);
+    const rotation = await updateStore(store => {
+      store.rotations ||= {};
+      const entry = store.rotations[tabId];
+      delete store.rotations[tabId];
+      if (!entry || Date.now() - (entry.createdAt || 0) > 90000) return null;
+      return entry;
+    });
+    return { ok: true, rotation };
+  }
+  if (msg.type === 'ROTATE_TAB') {
+    const handoffText = typeof msg.handoffText === 'string' ? msg.handoffText.trim() : '';
+    if (!handoffText || handoffText.length > 20000) throw new Error('Paket handoff rotasi tidak valid.');
+    const target = ZT.providerInfo.find(p => p.id === (msg.targetProvider || state.provider));
+    if (!target?.newChatUrl) throw new Error('Provider tujuan rotasi tidak didukung.');
+    if (typeof chrome.tabs?.create !== 'function') throw new Error('Browser tidak mendukung pembuatan tab otomatis.');
+    const newTab = await chrome.tabs.create({ url: target.newChatUrl, active: true });
+    if (!newTab?.id) throw new Error('Gagal membuka tab baru untuk rotasi.');
+    await updateStore(store => {
+      const currentBinding = store.bindings[String(sender.tab.id)];
+      if (!currentBinding || currentBinding.id !== state.bindingId) throw new Error('Binding berubah saat rotasi.');
+      store.bindings[String(newTab.id)] = {
+        port: currentBinding.port,
+        id: crypto.randomUUID(),
+        policy: ZT.normalizePolicy(currentBinding.policy),
+        policyRevision: crypto.randomUUID(),
+      };
+      store.rotations ||= {};
+      store.rotations[String(newTab.id)] = {
+        sourceTabId: sender.tab.id,
+        handoffText,
+        autoSend: Boolean(msg.autoSend),
+        createdAt: Date.now(),
+      };
+    });
+    return { ok: true, newTabId: newTab.id };
+  }
+  if (msg.type === 'COMPLETE_ROTATION') {
+    const sourceTabId = Number(msg.sourceTabId);
+    if (!Number.isInteger(sourceTabId) || sourceTabId === sender.tab.id) return { ok: true, closed: false };
+    try {
+      if (typeof chrome.tabs?.remove === 'function') await chrome.tabs.remove(sourceTabId);
+      return { ok: true, closed: true };
+    } catch { return { ok: true, closed: false }; }
+  }
   if (msg.type === 'UNDO_EDIT') {
     if (typeof msg.undoId !== 'string' || !msg.undoId) throw new Error('ID rollback tidak valid.');
     const result = await callServer(session, '/undo', { undoId: msg.undoId,
@@ -403,4 +450,17 @@ async function handle(msg, sender) {
 chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   handle(msg, sender).then(reply, err => reply({ ok: false, error: err.message || 'Bridge gagal.' }));
   return true;
+});
+chrome.runtime.onConnect?.addListener(port => {
+  if (port?.name !== 'zt-keepalive') return;
+  const sender = port.sender;
+  if (sender?.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.tab?.id || !ZT.providerInfo.some(p => p.origin === sender.origin)) {
+    try { port.disconnect(); } catch {}
+    return;
+  }
+  const timer = setInterval(() => {
+    try { port.postMessage({ type: 'BRIDGE_WAKE' }); }
+    catch { clearInterval(timer); }
+  }, 2500);
+  port.onDisconnect.addListener(() => clearInterval(timer));
 });

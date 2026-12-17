@@ -24,7 +24,7 @@
         if (message.allowGitWrite !== undefined) state.sessions[message.port].allowGitWrite = message.allowGitWrite;
         if (message.commandTimeout !== undefined) state.sessions[message.port].commandTimeout = message.commandTimeout;
       }
-      if (message.type === 'PING_NATIVE') return { ok: true, name: 'com.zerotrustbridge.host', version: '2.8.1', platform: 'linux' };
+      if (message.type === 'PING_NATIVE') return { ok: true, name: 'com.zerotrustbridge.host', version: '2.8.2', platform: 'linux' };
       if (message.type === 'BIND_TAB') { state.boundPort = message.port; state.autoPolicy = { autoRead: false, autoEdit: false, autoInsert: true, autoSend: false, maxSteps: 0 }; }
       if (message.type === 'CONNECT_SESSION') { state.sessions[message.port] = { ...session, port: message.port, online: true, toolchains: [] }; state.boundPort = message.bindTabId ? message.port : null; }
       if (message.type === 'WIPE_SESSION' || message.type === 'STOP_NATIVE') {

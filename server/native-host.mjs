@@ -297,7 +297,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const feed = createNativeReader(async msg => {
       try {
         if (msg?.action === 'ping') {
-          reply({ ok: true, name: NATIVE_HOST_NAME, version: '2.8.1', platform: process.platform });
+          reply({ ok: true, name: NATIVE_HOST_NAME, version: '2.8.2', platform: process.platform });
           process.exit(0);
         }
         if (msg?.action === 'launch') {

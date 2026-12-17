@@ -171,7 +171,7 @@ $('checkNative').addEventListener('click', async () => {
   $('copyNativeInstall').hidden = true;
   const res = await send({ type: 'PING_NATIVE' });
   $('nativeStatus').textContent = res.ok
-    ? `Launcher siap (${res.platform || 'lokal'} · v${res.version || '2.8.1'}).`
+    ? `Launcher siap (${res.platform || 'lokal'} · v${res.version || '2.8.2'}).`
     : (res.error || 'Launcher belum aktif.');
   if (!res.ok) $('copyNativeInstall').hidden = false;
 });

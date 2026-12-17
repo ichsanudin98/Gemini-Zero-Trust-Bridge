@@ -9,10 +9,19 @@ function harness() {
   const tabs = { 1: { id: 1, url: 'https://gemini.google.com/app/one' }, 2: { id: 2, url: 'https://chatgpt.com/c/two' }, 3: { id: 3, url: 'https://claude.ai/chat/three' } };
   const calls = [], ext = 'a'.repeat(32), popup = { id: ext, url: `chrome-extension://${ext}/popup.html` };
   const health = { ok: true, protocolVersion: 2, workspace: 'demo', workspaceId: 'workspace', serverId: 'server', profile: 'strict', toolchains: [], allowedCommands: ['git', 'ls'] };
+  let nextTabId = 10;
+  const removedTabs = [];
   const chrome = {
     runtime: { id: ext, getURL: p => `chrome-extension://${ext}/${p}`, onMessage: { addListener: fn => { listener = fn; } } },
     storage: { session: { setAccessLevel: async () => {}, get: async key => structuredClone({ [key]: storage[key] }), set: async data => { Object.assign(storage, structuredClone(data)); } } },
-    tabs: { get: async id => structuredClone(tabs[id]), query: async () => Object.values(tabs), sendMessage: async () => {}, onRemoved: { addListener: () => {} } },
+    tabs: {
+      get: async id => structuredClone(tabs[id]),
+      query: async () => Object.values(tabs),
+      create: async ({ url }) => { const id = nextTabId++; tabs[id] = { id, url }; return structuredClone(tabs[id]); },
+      remove: async id => { removedTabs.push(id); delete tabs[id]; },
+      sendMessage: async () => {},
+      onRemoved: { addListener: () => {} },
+    },
   };
   const ctx = vm.createContext({ chrome, crypto, console, URL, AbortController, setTimeout, clearTimeout, fetch: async (url, init) => {
     calls.push({ url, body: JSON.parse(init.body) });
@@ -25,7 +34,7 @@ function harness() {
   const send = (message, from = popup) => new Promise(resolve => listener(message, from, resolve));
   const connect = id => send({ type: 'CONNECT_SESSION', port: 43110, token: 'b'.repeat(64), bindTabId: id });
   const state = async id => (await send({ type: 'GET_TAB_STATE' }, sender(id))).state;
-  return { send, sender, connect, state, tabs, calls, health, popup, intercept: fn => { transportHook = fn; } };
+  return { send, sender, connect, state, tabs, removedTabs, calls, health, popup, intercept: fn => { transportHook = fn; } };
 }
 
 test('background accepts all three providers, keeps tokens private, refuses content config', async () => {
@@ -323,7 +332,7 @@ test('background streams command tail, refuses auto delete_file, and supports na
 
   const localStop = persistentHarness({}, async (host, payload) => {
     assert.equal(host, 'com.zerotrustbridge.host');
-    if (payload.action === 'ping') return { ok: true, name: host, version: '2.8.1', platform: 'linux' };
+    if (payload.action === 'ping') return { ok: true, name: host, version: '2.8.2', platform: 'linux' };
     if (payload.action === 'launch') {
       assert.equal(payload.dockerImage, 'node:22-alpine');
       return { ok: true, port: 43112, token: 'd'.repeat(64), workspace: 'demo' };
@@ -332,7 +341,7 @@ test('background streams command tail, refuses auto delete_file, and supports na
   });
   const ping = await localStop.send({ type: 'PING_NATIVE' });
   assert.equal(ping.ok, true);
-  assert.equal(ping.version, '2.8.1');
+  assert.equal(ping.version, '2.8.2');
   await localStop.send({ type: 'LAUNCH_NATIVE', workspacePath: '/tmp/demo', dockerImage: 'node:22-alpine', bindTabId: 1 });
   const stopped = await localStop.send({ type: 'STOP_NATIVE', port: 43112 });
   assert.equal(stopped.ok, true);
@@ -346,5 +355,38 @@ test('background streams command tail, refuses auto delete_file, and supports na
   const offlineRes = await live.send({ type: 'GET_TAB_STATE', checkHealth: true }, live.sender(1));
   assert.equal(offlineRes.state.serverOnline, false);
   assert.match(offlineRes.state.serverError, /gagal/);
+});
+
+test('ROTATE_TAB creates a bound new tab, claims handoff once, and only closes source tab on COMPLETE_ROTATION', async () => {
+  const h = harness();
+  await h.connect(1);
+  const oldState = await h.state(1);
+  await h.send({ type: 'UPDATE_AUTO_POLICY', tabId: 1, bindingId: oldState.bindingId, autoPolicy: { autoRead: true, autoSend: true } });
+  const activeState = await h.state(1);
+
+  const rotated = await h.send({ type: 'ROTATE_TAB', context: activeState, handoffText: 'Handoff compact payload', autoSend: true }, h.sender(1));
+  assert.equal(rotated.ok, true);
+  const newId = rotated.newTabId;
+  assert.equal(h.removedTabs.length, 0, 'old tab must remain open until COMPLETE_ROTATION');
+  assert.equal(h.tabs[newId].url, 'https://gemini.google.com/app');
+
+  const newState = await h.state(newId);
+  assert.equal(newState.bound, true);
+  assert.equal(newState.port, 43110);
+  assert.equal(newState.autoPolicy.autoRead, true);
+  assert.equal(newState.autoPolicy.autoSend, true);
+
+  const claimed = await h.send({ type: 'CLAIM_ROTATION', context: newState }, h.sender(newId));
+  assert.equal(claimed.ok, true);
+  assert.equal(claimed.rotation.sourceTabId, 1);
+  assert.equal(claimed.rotation.handoffText, 'Handoff compact payload');
+
+  const secondClaim = await h.send({ type: 'CLAIM_ROTATION', context: newState }, h.sender(newId));
+  assert.equal(secondClaim.rotation, null, 'rotation payload should be consumed once');
+
+  const completed = await h.send({ type: 'COMPLETE_ROTATION', context: newState, sourceTabId: 1 }, h.sender(newId));
+  assert.equal(completed.ok, true);
+  assert.equal(completed.closed, true);
+  assert.deepEqual(h.removedTabs, [1]);
 });
 

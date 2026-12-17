@@ -44,10 +44,20 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
   };
   const sendButton = () => first(config.send)?.closest('button') || first(config.send);
   const busy = () => Boolean(first(config.stop) || [...doc.querySelectorAll(config.streaming)].some(visible));
-  const responseNodes = () => [...doc.querySelectorAll(config.responses)].filter(el => visible(el) && !el.parentElement?.closest(config.responses));
-  const userNodes = () => [...doc.querySelectorAll(config.users)].filter(visible);
+  const tailVisible = (selector, limit, extraFilter) => {
+    const all = [...doc.querySelectorAll(selector)];
+    const start = limit > 0 && all.length > limit ? all.length - limit : 0;
+    const out = [];
+    for (let i = start; i < all.length; i++) {
+      const el = all[i];
+      if (visible(el) && (!extraFilter || extraFilter(el))) out.push(el);
+    }
+    return out;
+  };
+  const responseNodes = ({ limit = 0 } = {}) => tailVisible(config.responses, limit, el => !el.parentElement?.closest(config.responses));
+  const userNodes = ({ limit = 0 } = {}) => tailVisible(config.users, limit);
   const isEditor = (target) => { const el = editor(); return Boolean(el && (el === target || el.contains(target))); };
-  const BUILD_VERSION = globalThis.chrome?.runtime?.getManifest?.()?.version || '2.8.1';
+  const BUILD_VERSION = globalThis.chrome?.runtime?.getManifest?.()?.version || '2.8.2';
   const normalized = value => value.replace(/\r\n?/g, '\n').trim();
   let lastDeliveryDiagnostic = null, writeStrategy = 'none';
   const matchesDraft = (el, expected) => normalized(text(el)) === normalized(expected)
@@ -109,9 +119,10 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
       placeCaret();
       let handled = false;
       // Gemini should receive a plain native edit before its clipboard pipeline
-      // gets a chance to reinterpret Markdown/rich content. Never fall back if
-      // an attempt consumed input or changed the draft, even partially.
-      if (config.nativeInsert) {
+      // gets a chance to reinterpret Markdown/rich content. When unfocused or
+      // hidden, execCommand often no-ops in Chromium so prefer synthetic paste.
+      const preferNative = Boolean(config.nativeInsert && !doc.hidden && (typeof doc.hasFocus !== 'function' || doc.hasFocus()));
+      if (preferNative) {
         writeStrategy = 'native';
         try { handled = doc.execCommand('insertText', false, chunk); } catch { /* Untouched editor can use paste fallback. */ }
         handled = handled || !el.isConnected || editor() !== el || text(el) !== before;
@@ -126,7 +137,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
           handled = event.defaultPrevented || matchesDraft(el, expected);
         } catch { /* The native fallback is only safe on the same untouched editor. */ }
       }
-      if (!handled && !config.nativeInsert && !cancelled() && el.isConnected && editor() === el && text(el) === before && !busy()) {
+      if (!handled && !preferNative && !cancelled() && el.isConnected && editor() === el && text(el) === before && !busy()) {
         placeCaret(); el.focus();
         writeStrategy = 'native-fallback';
         doc.execCommand('insertText', false, chunk);
@@ -142,9 +153,9 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     doc.addEventListener('beforeinput', userEdit, true);
     doc.addEventListener('input', userEdit, true);
     try {
-      const deadline = Date.now() + 3000;
+      const deadline = Date.now() + (doc.hidden ? 6000 : 3000);
       while (Date.now() < deadline) {
-        await wait(100);
+        await wait(doc.hidden ? 250 : 100);
         if (cancelled()) return { ok: false, expectedDraft: expected, error: 'Penyisipan dihentikan karena konteks/kebijakan berubah. Periksa draft.' };
         if (edited) return { ok: false, expectedDraft: expected, error: 'Draft diedit saat hasil dimasukkan. Periksa draft sebelum melanjutkan.' };
         const current = editor();
@@ -184,8 +195,9 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
         button.click();
         // Only a newly observed matching user message confirms acceptance. Empty or
         // replaced composers and unrelated generation indicators are not receipts.
-        for (let j = 0; j < 30; j++) {
-          await wait(200);
+        const sendDeadline = Date.now() + (doc.hidden ? 10000 : 6000);
+        while (Date.now() < sendDeadline) {
+          await wait(doc.hidden ? 400 : 200);
           if (cancelled()) return { ok: false, dispatched: true, receiptSnapshot, error: 'Konteks berubah setelah klik Kirim. Periksa percakapan.' };
           if (findDelivery(expected, receiptSnapshot)) return { ok: true, dispatched: true, receiptSnapshot };
         }
@@ -196,7 +208,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     return { ok: false, retryable: true, waitKind: 'send', error: 'Menunggu tombol Kirim siap…' };
   }
   const nonContent = 'button, script, style, [aria-hidden="true"]:not(.query-text-line), .cdk-visually-hidden, .sr-only, .visually-hidden, [class*="screen-reader"]';
-  const userTextCache = new WeakMap();
+  const userTextCache = new WeakMap(), bareTokens = new WeakMap();
   const userText = node => {
     if (!node) return '';
     if ('value' in node) return String(node.value || '').trim();
@@ -216,7 +228,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     return value;
   };
   const lastHumanUser = () => {
-    const users = userNodes();
+    const users = userNodes({ limit: 24 });
     for (let i = users.length - 1; i >= 0; i--) {
       if (!ZT.deliveryReceipt(userText(users[i]))) return users[i];
     }
@@ -230,7 +242,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
   // the provider reuses a user node or detaches the preceding assistant response.
   // An already-present match cannot confirm a fresh send after a history rerender.
   const captureDelivery = expected => {
-    const users = userNodes();
+    const users = userNodes({ limit: 16 });
     for (let i = users.length - 1; i >= 0; i--) {
       if (ZT.matchesDelivery(userText(users[i]), expected)) return { alreadyPresent: true };
     }
@@ -238,7 +250,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
   };
   const findDelivery = (expected, snapshot) => {
     if (!snapshot || snapshot.alreadyPresent) return null;
-    const users = userNodes();
+    const users = userNodes({ limit: 16 });
     for (let i = users.length - 1; i >= 0; i--) {
       if (ZT.matchesDelivery(userText(users[i]), expected)) return users[i];
     }
@@ -324,12 +336,35 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
   }
   const isSupersededTurn = source => {
     if (!source?.isConnected) return true;
-    const responses = responseNodes();
+    const responses = responseNodes({ limit: 20 });
     if (!isResponseActive(source, lastHumanUser(), responses)) return true;
-    const sentAfter = userNodes().find(u => Boolean(source.compareDocumentPosition(u) & 4));
+    const sentAfter = userNodes({ limit: 20 }).find(u => Boolean(source.compareDocumentPosition(u) & 4));
     if (!sentAfter) return false;
     return responses.some(r => r !== source && Boolean(sentAfter.compareDocumentPosition(r) & 4));
   };
+  const optimizeHistory = (keepRecent = 12) => {
+    if (!config.turns) return 0;
+    const all = doc.querySelectorAll(config.turns);
+    const cutoff = all.length - keepRecent;
+    let hiddenCount = 0;
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      if (i < cutoff) {
+        if (el.dataset.ztCv !== '1') {
+          el.style.contentVisibility = 'auto';
+          el.style.containIntrinsicSize = 'auto 320px';
+          el.dataset.ztCv = '1';
+        }
+        hiddenCount++;
+      } else if (el.dataset.ztCv === '1') {
+        el.style.contentVisibility = '';
+        el.style.containIntrinsicSize = '';
+        delete el.dataset.ztCv;
+      }
+    }
+    return hiddenCount;
+  };
+  const turnCount = () => config.turns ? doc.querySelectorAll(config.turns).length : 0;
   return {
     id: config.id, name: config.name,
     capabilities: { scan: true, insert: true, attach: true, autoSend: true, handoff: true },
@@ -341,20 +376,40 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     },
     editor, isEditor, isGenerating: busy, responseNodes, userNodes,
     // Tool results are continuations of the same task, not a new user request.
-    requestIsActive: response => isResponseActive(response, lastHumanUser(), responseNodes()),
-    isSupersededTurn,
+    requestIsActive: response => isResponseActive(response, lastHumanUser(), responseNodes({ limit: 20 })),
+    isSupersededTurn, optimizeHistory, turnCount,
     userText, captureDelivery, findDelivery,
     afterNewUser: (response, oldUsers) => {
-      const latest = userNodes().at(-1);
+      const latest = userNodes({ limit: 12 }).at(-1);
       return Boolean(latest && (oldUsers instanceof Map ? oldUsers.get(latest) !== userText(latest) : !oldUsers.has(latest)) && (latest.compareDocumentPosition(response) & 4));
     },
     isSendTarget: (target) => { const btn = sendButton(); return Boolean(btn && (target === btn || btn.contains(target))); },
     blocks: ({ activeOnly = false } = {}) => {
-      const responses = responseNodes();
+      const responses = responseNodes({ limit: activeOnly ? 20 : 0 });
       const target = activeOnly ? (() => { const anchor = lastHumanUser(); return responses.filter(r => isResponseActive(r, anchor, responses)); })() : responses;
-      return target.flatMap((response, index, all) => [...response.querySelectorAll('pre code, code')]
-        .filter(block => !block.parentElement?.closest('code'))
-        .map(block => ({ block, response, latest: index === all.length - 1, text: block.textContent?.trim() || '' })));
+      const out = [];
+      for (let index = 0; index < target.length; index++) {
+        const response = target[index], latest = index === target.length - 1;
+        const codeBlocks = [...response.querySelectorAll('pre code, code')]
+          .filter(block => !block.parentElement?.closest('code'))
+          .map(block => ({ block, response, latest, text: block.textContent?.trim() || '' }));
+        out.push(...codeBlocks);
+        if (typeof ZT.extractBareCalls === 'function' && (response.textContent || '').includes('"__agent_bridge__')) {
+          const copy = response.cloneNode(true);
+          copy.querySelectorAll(`pre, code, ${nonContent}`).forEach(el => el.remove());
+          const bareList = ZT.extractBareCalls(text(copy));
+          if (bareList.length) {
+            let tokens = bareTokens.get(response);
+            if (!tokens) { tokens = new Map(); bareTokens.set(response, tokens); }
+            bareList.forEach((bareText, i) => {
+              let token = tokens.get(i);
+              if (!token) { token = { bare: true, index: i }; tokens.set(i, token); }
+              out.push({ block: token, response, latest, text: bareText });
+            });
+          }
+        }
+      }
+      return out;
     },
     turns: ({ limit = 24 } = {}) => {
       const all = [...doc.querySelectorAll(config.turns)], out = [];

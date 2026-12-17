@@ -236,7 +236,7 @@ export function createMcpServer({
           result: {
             protocolVersion: '2024-11-05',
             capabilities: { tools: {}, resources: {}, prompts: {} },
-            serverInfo: { name: 'zero-trust-bridge', version: '2.8.1' },
+            serverInfo: { name: 'zero-trust-bridge', version: '2.8.2' },
           },
         };
       }

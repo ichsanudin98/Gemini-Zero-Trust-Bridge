@@ -32,6 +32,42 @@ ZT.callFormatError = text => {
   catch { return 'Sintaks JSON tidak valid atau belum lengkap. Periksa escape, tanda kutip, koma, dan kurung penutup.'; }
   return 'Struktur request tidak valid. Gunakan envelope v1, ID unik, tool yang didukung, dan args berbentuk objek.';
 };
+// Extract valid v1 bridge calls written as plain text outside markdown code blocks.
+// Linear-time brace scanner; only returns slices that strictly pass ZT.parseCall.
+ZT.extractBareCalls = text => {
+  if (typeof text !== 'string' || !text.includes('"__agent_bridge__') || text.length > 1200000) return [];
+  const results = [];
+  let pos = 0;
+  while (pos < text.length && results.length < 10) {
+    const start = text.indexOf('{', pos);
+    if (start === -1) break;
+    let depth = 0, inStr = false, esc = false, end = -1;
+    for (let i = start; i < text.length; i++) {
+      const c = text[i];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (c === '\\') { esc = true; continue; }
+        if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') { inStr = true; continue; }
+      if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (depth === 0) { end = i; break; }
+      }
+    }
+    if (end === -1) break;
+    const slice = text.slice(start, end + 1);
+    if (slice.includes('"__agent_bridge__') && ZT.parseCall(slice)) {
+      results.push(slice);
+      pos = end + 1;
+    } else {
+      pos = start + 1;
+    }
+  }
+  return results;
+};
 ZT.fingerprint = async (call) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([call.tool, call.args]))))]
   .map(byte => byte.toString(16).padStart(2, '0')).join('');
 // Match the complete protocol header at the start of a user message. Provider
