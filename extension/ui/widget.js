@@ -214,7 +214,7 @@ input { accent-color:var(--accent); }
       }
       if (diagnosticsOpen || !state.bound) {
         const selectorStatus = diag?.selectorIssues?.length ? `PERINGATAN (${diag.selectorIssues.join(', ')})` : 'OK';
-        diagText = `Provider: ${diag?.provider || '-'} | Build: ${diag?.build || 'unknown'} | Selector: ${selectorStatus} | Editor: ${diag?.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diag?.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diag?.responses ?? 0}${Number.isFinite(diag?.scanMs) ? ` | Scan: ${diag.scanMs} ms` : ''} | Generating: ${diag?.generating ? 'ya' : 'tidak'} | Draft: ${diag?.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diag?.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diag.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
+        diagText = `Provider: ${diag?.provider || '-'} | Build: ${diag?.build || 'unknown'} | Selector: ${selectorStatus} | Editor: ${diag?.editor ? 'OK' : 'tidak ditemukan'} | Kirim: ${diag?.send ? 'ditemukan' : 'belum siap'} | Respons asisten: ${diag?.responses ?? 0}${Number.isFinite(diag?.scanMs) ? ` | Scan: ${diag.scanMs} ms` : ''} | Generating: ${diag?.generating ? `ya (${diag.generatingBy || '?'})` : 'tidak'} | Draft: ${diag?.draft ? 'ada' : 'kosong'}. Jika selector berubah, gunakan Copy/.txt. ${diag?.delivery ? ` Verifikasi editor: ${JSON.stringify(ZT.cleanDeliveryDiagnostic(diag.delivery))}.` : ''} CLI di host menjalankan kode proyek dengan hak user; Docker mengisolasi proses, bukan file sensitif dalam mount.`;
         $('diagPanel').textContent = diagText;
       }
     }

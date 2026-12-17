@@ -43,7 +43,18 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
     return candidates.find(el => el === focused || el.contains(focused)) || candidates[0] || null;
   };
   const sendButton = () => first(config.send)?.closest('button') || first(config.send);
-  const busy = () => Boolean(first(config.stop) || [...doc.querySelectorAll(config.streaming)].some(visible));
+  const stopButton = () => config.stop.flatMap(s => [...doc.querySelectorAll(s)]).find(enabled) || null;
+  const streamingActive = () => {
+    const markers = [...doc.querySelectorAll(config.streaming)].filter(visible);
+    if (!markers.length) return false;
+    const latest = responseNodes({ limit: 4 }).at(-1);
+    if (!latest) return true;
+    return markers.some(el => {
+      const owner = el.closest(config.responses);
+      return !owner || owner === latest;
+    });
+  };
+  const busy = () => Boolean(stopButton() || streamingActive());
   const tailVisible = (selector, limit, extraFilter) => {
     const all = [...doc.querySelectorAll(selector)];
     const start = limit > 0 && all.length > limit ? all.length - limit : 0;
@@ -390,7 +401,7 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
       const out = [];
       for (let index = 0; index < target.length; index++) {
         const response = target[index], latest = index === target.length - 1;
-        const codeBlocks = [...response.querySelectorAll('pre code, code')]
+        const codeBlocks = [...response.querySelectorAll('pre code, code, pre:not(:has(code))')]
           .filter(block => !block.parentElement?.closest('code'))
           .map(block => ({ block, response, latest, text: block.textContent?.trim() || '' }));
         out.push(...codeBlocks);
@@ -426,9 +437,11 @@ ZT.createAdapter = (config, doc = document, loc = location) => {
       const selectorIssues = [];
       if (!hasEditorNode) selectorIssues.push('editor');
       if (users.length && !responses.length && !busy()) selectorIssues.push('responses');
+      const hasStop = Boolean(stopButton()), hasStreaming = streamingActive();
       return {
         provider: config.name, build: BUILD_VERSION, editor: Boolean(ed), send: Boolean(sendBtn),
-        delivery: lastDeliveryDiagnostic, responses: responses.length, users: users.length, generating: busy(),
+        delivery: lastDeliveryDiagnostic, responses: responses.length, users: users.length,
+        generating: hasStop || hasStreaming, generatingBy: hasStop ? 'stop' : hasStreaming ? 'streaming' : 'none',
         draft: Boolean(ed && text(ed).trim()), selectorIssues,
         capabilities: { scan: true, insert: Boolean(ed), attach: Boolean(ed), autoSend: Boolean(ed && sendBtn), handoff: true },
       };
